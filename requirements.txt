@@ -4,3 +4,4 @@ ttkthemes
 ttkbootstrap
 Pillow>=12.2.0
 browser-cookie3>=0.20.1
+playwright>=1.50,<2
