@@ -5,6 +5,7 @@ import requests
 import imdb_gallery
 import archived_moe
 import fourchan_links
+import avpgalaxy
 from request_pacing import PacedSession, PacingCancelled, retry_after_seconds
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin, urlparse, urlunparse, quote, unquote, parse_qs, urlencode
@@ -351,6 +352,8 @@ def select_adapter_for_url(url: str) -> str:
         or "4cdn.org" in domain
     ):
         return "4chan"
+    if avpgalaxy.is_gallery_url(url):
+        return "avpgalaxy"
     if select_universal_rules(url):
         return "universal"
     return "coppermine"
@@ -2074,7 +2077,7 @@ def _discovery_request(
     return response
 
 
-def fetch_html_cached(url, page_cache, log=lambda msg: None, quick_scan=True, indent="", stop_flag=None):
+def fetch_html_cached(url, page_cache, log=lambda msg: None, quick_scan=True, indent="", stop_flag=None, referer=None):
     """Fetch gallery HTML with at most one HTTP request per cache revalidation.
 
     A conditional GET replaces the previous HEAD + GET pair. A blocking 403/429
@@ -2094,7 +2097,7 @@ def fetch_html_cached(url, page_cache, log=lambda msg: None, quick_scan=True, in
             log(f"{indent}Using fresh cached page: {url}")
             return entry["html"], False
 
-    headers = {}
+    headers = {"Referer": referer} if referer is not None else {}
     if entry and quick_scan:
         if entry.get("etag"):
             headers["If-None-Match"] = entry["etag"]
@@ -3022,6 +3025,13 @@ def discover_or_load_gallery_tree(
             quick_scan=quick_scan,
             cached_nodes=cached_nodes,
         )
+    elif site_type == "avpgalaxy":
+        tree = avpgalaxy.discover_tree(
+            root_url, lambda url: fetch_html_cached(
+                url, pages, log=log, quick_scan=quick_scan, stop_flag=stop_flag,
+                referer="",
+            )[0],
+        )
     elif site_type == "imdb":
         tree = imdb_gallery.discover_tree(
             root_url, session, pages, log=log, quick_scan=quick_scan,
@@ -3712,7 +3722,7 @@ def download_image_candidates(candidate_urls, output_dir, log, index=None, total
                              album_stats=None, max_attempts=3, referer=None,
                              filename_hint=None, stop_flag=None,
                              min_width=0, min_height=0,
-                             abort_on_block=False):
+                             abort_on_block=False, fixed_filename=False):
     """Try every candidate once, then retry the whole block if all fail.
 
     Parameters
@@ -3813,10 +3823,10 @@ def download_image_candidates(candidate_urls, output_dir, log, index=None, total
             # Use the URL path name as a default; some Coppermine endpoints are PHP
             # but still return images (we'll fix the extension after headers).
             parsed = urlparse(candidate)
-            url_name = os.path.basename(parsed.path) or "file"
+            url_name = filename_hint if fixed_filename else (os.path.basename(parsed.path) or "file")
             url_ext = os.path.splitext(url_name)[1].lower()
             prechecked_path = None
-            if url_ext in IMAGE_EXTS or url_ext in MEDIA_EXTS:
+            if fixed_filename or url_ext in IMAGE_EXTS or url_ext in MEDIA_EXTS:
                 prechecked_path = os.path.join(output_dir, url_name)
                 if os.path.exists(prechecked_path):
                     log(f"Already downloaded: {url_name}")
@@ -3853,7 +3863,9 @@ def download_image_candidates(candidate_urls, output_dir, log, index=None, total
                     raise Exception(
                         f"URL does not return media: {candidate} (Content-Type: {ctype})"
                     )
-                fname = _filename_from_headers(url_name, r.headers, ctype, filename_hint=filename_hint)
+                fname = url_name if fixed_filename else _filename_from_headers(
+                    url_name, r.headers, ctype, filename_hint=filename_hint
+                )
                 fpath = os.path.join(output_dir, fname)
                 if os.path.exists(fpath):
                     log(f"Already downloaded: {fname}")
@@ -4189,7 +4201,8 @@ def download_4chan_archive_candidates(
 
 
 def threaded_download_worker(download_queue, log, stop_flag, polite=False,
-                             min_width=0, min_height=0, abort_on_block=False):
+                             min_width=0, min_height=0, abort_on_block=False,
+                             fixed_filename=False):
     """Drain queued downloads, even when cancellation or a worker error occurs."""
     while True:
         try:
@@ -4221,6 +4234,7 @@ def threaded_download_worker(download_queue, log, stop_flag, polite=False,
                     stop_flag=stop_flag,
                     min_width=min_width, min_height=min_height,
                     abort_on_block=abort_on_block,
+                    **({"fixed_filename": True} if fixed_filename else {}),
                 )
         except Exception as exc:
             log(f"Unexpected download worker error: {exc}")
@@ -4369,6 +4383,13 @@ def _rip_galleries_impl(selected_albums, output_root, log, root_url, quick_scan=
                 image_entries = universal_get_all_candidate_images_from_album(
                     album_url, rules, log=log, page_cache=pages, quick_scan=quick_scan
                 )
+            elif site_type == "avpgalaxy":
+                image_entries = avpgalaxy.image_entries(
+                    album_url, lambda url: fetch_html_cached(
+                        url, pages, log=log, quick_scan=quick_scan, stop_flag=stop_flag,
+                        referer="",
+                    )[0], sanitize_name,
+                )
             elif site_type == "yandex":
                 image_entries = yandex_result_image_entries(album_url, log=log)
             elif site_type == "imdb":
@@ -4390,14 +4411,17 @@ def _rip_galleries_impl(selected_albums, output_root, log, root_url, quick_scan=
             continue
         except requests.RequestException as exc:
             status = getattr(getattr(exc, "response", None), "status_code", None)
-            detail = f"HTTP {status}" if status is not None else exc.__class__.__name__
+            detail = f"HTTP {status}" if status is not None else (
+                str(exc) if site_type == "avpgalaxy" else exc.__class__.__name__
+            )
             log(
                 f"  Skipping unavailable album: {album_name} "
                 f"({album_url}, {detail})"
             )
-            if site_type == "coppermine" and status in {403, 429}:
-                log("Access restricted: stopping remaining Coppermine album requests.")
-                stop_flag.set()
+            if site_type in {"coppermine", "avpgalaxy"} and status in {403, 429}:
+                log(f"Access restricted: stopping remaining {site_type} album requests.")
+                if stop_flag is not None:
+                    stop_flag.set()
                 save_page_cache(root_url, tree, pages)
                 return
             continue
@@ -4449,7 +4473,7 @@ def _rip_galleries_impl(selected_albums, output_root, log, root_url, quick_scan=
             target=threaded_download_worker,
             args=(
                 q, log, stop_flag, mimic_human, min_width, min_height,
-                site_type == "coppermine",
+                site_type == "coppermine", site_type == "avpgalaxy",
             ),
         )
         t.daemon = True
