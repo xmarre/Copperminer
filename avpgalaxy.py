@@ -21,8 +21,9 @@ PAGE_PATH = re.compile(r"/page/\d+/?$", re.I)
 class BrowserHTMLRequired(requests.RequestException):
     """Metadata cannot be retrieved or an offline snapshot is missing."""
 
-    def __init__(self, url, reason):
+    def __init__(self, url, reason, blocked=False):
         self.url = url
+        self.blocked = blocked
         super().__init__(f"{reason}: {url}. Open the page in your browser, save "
                          "the actual gallery as HTML only, and use AvPGalaxy HTML.")
 
@@ -91,7 +92,7 @@ def fetch_metadata(directory, url, live_fetch, log, offline=False):
     except requests.HTTPError as exc:
         response = exc.response
         if response is not None and response.status_code in {403, 429}:
-            raise BrowserHTMLRequired(url, f"AvPGalaxy metadata returned HTTP {response.status_code}") from exc
+            raise BrowserHTMLRequired(url, f"AvPGalaxy metadata returned HTTP {response.status_code}", blocked=True) from exc
         raise
 
 
