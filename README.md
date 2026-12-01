@@ -13,6 +13,7 @@ A hassle-free GUI tool to recursively download full-size images from any Copperm
 - Select/Unselect all and Stop buttons — Quickly manage or cancel downloads
 - Resizable log panel — Drag to change how much space the log uses
 - 4chan support — Browse live boards/threads, download native attachments and direct media-file links in post comments (including Catbox videos), and automatically look for expired threads in supported third-party archives. Restore surviving originals into the existing 4chan folder and import browser-saved archive API JSON when automated metadata access is denied
+- AvPGalaxy support — Discover movie gallery indexes and direct-image albums, following album pagination and extracting full-size links without per-image page requests
 - IMDb support — Download complete title/person photo galleries, individual media viewer photos, and combined title/person/image-type selections at original resolution
 - Yandex Images support — Paste a keyword/search phrase, an image URL, or a Yandex Images search URL; preview thumbnail results, sort by resolution/size/domain/title, follow similar-image searches, download the original/highest-resolution candidate URLs Yandex exposes, and import saved Yandex HTML when direct requests hit a CAPTCHA
 - Adaptive scraping engine — Handles custom Coppermine themes, multi-page albums, custom anti-hotlinking, and referer requirements
@@ -197,6 +198,26 @@ that a site's scraping restrictions will allow automated access. Lower worker
 counts reduce concurrent transfers; pacing controls **request starts**, not how
 many transfers remain open. The toggle is captured when each discovery or download job starts, so concurrent jobs cannot alter one another's pacing mode.
 
+### AvPGalaxy galleries
+
+Paste an individual AvPGalaxy gallery URL, such as
+`https://www.avpgalaxy.net/alien-movies/prometheus/gallery/behind-the-scenes/`,
+or a movie gallery index ending in `/gallery/`. Choose **Discover Galleries**,
+select the desired albums, then start the download.
+
+The adapter follows explicit same-album pagination links and reads direct
+image links and explicit full-size image attributes in the gallery content.
+It excludes known thumbnail paths and resized derivatives, deduplicates
+image URLs, and uses the existing download queue, Referer handling,
+minimum-resolution filter, and stop controls. It does not crawl unrelated
+movie galleries or request a detail page or HEAD probe for every image.
+An album without extractable original links reports an error instead of
+being treated as an empty successful scan.
+
+Only publicly accessible server-rendered gallery markup is supported.
+Access restrictions, JavaScript-only galleries, and unrecognized markup
+may prevent extraction.
+
 ### IMDb Usage
 
 Paste an IMDb movie, series, episode, or person URL into **Gallery Root URL**, then click **Discover Galleries**. Select **All photos** and start the download. `/mediaindex/` gallery links work too. Discovery follows every cursor page and checks the number of unique image records against IMDb's total before offering the gallery for download. **Stop** cancels IMDb discovery between requests and during retry waits.
@@ -226,7 +247,7 @@ Filtered selections use a separate stable subfolder. IMDb's gallery API supplies
 
 ## Limitations
 
-- Supports Coppermine, IMDb title/person photo galleries, 4chan, Yandex Images text/reverse search, and a small set of rule-based sites (initially ThePlace2 and LiveJournal photos): other galleries may fail
+- Supports Coppermine, AvPGalaxy movie galleries, IMDb title/person photo galleries, 4chan, Yandex Images text/reverse search, and a small set of rule-based sites (initially ThePlace2 and LiveJournal photos): other galleries may fail
 - IMDb support downloads the images exposed by the selected public gallery. A series gallery does not recursively enumerate separate episode galleries, and a person's gallery does not recursively enumerate every film in their filmography. Use the corresponding title/episode URLs to download those galleries. IMDb may block or restrict API access; Copperminer reports that condition explicitly.
 - Yandex support depends on Yandex's public HTML and can be rate-limited or CAPTCHA-gated by Yandex. Copperminer detects CAPTCHA/block pages, retries with alternate hosts, supports explicit opt-in local browser cookie reuse, and supports saved-HTML import as a manual fallback. Some result file sizes are only available after probing.
 - No thumbnails or junk: heuristically skips thumbnails and UI icons to save only the original images
