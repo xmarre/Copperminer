@@ -214,9 +214,23 @@ movie galleries or request a detail page or HEAD probe for every image.
 An album without extractable original links reports an error instead of
 being treated as an empty successful scan.
 
-**If AvPGalaxy returns HTTP 403 or 429:** Copperminer stops automated metadata
-requests rather than retrying the challenge. To import a browser-accessible
-gallery:
+**Browser session (enabled by default for AvPGalaxy):** Copperminer opens a
+visible Chrome or Edge window with a dedicated local browser profile.
+If verification is presented, complete it yourself in that window. Select
+any number of albums and start downloading; one browser session visits their
+album pages, follows pagination, and retrieves the original images. No
+per-album HTML saves are required. The dedicated profile is reused between
+discovery and download, although the site may request verification again.
+The first use may prompt to install Playwright into the application's Python
+environment. Browser downloads are sequential, with at least one second
+between request starts; images are validated and saved atomically, and existing
+files are skipped. The browser does not automate verification, disguise itself,
+or guarantee that access will be granted. A denied media request stops the job.
+
+**Manual fallback:** Disable **Use browser session** to use direct HTTP
+requests or imported HTML. If metadata returns HTTP 403 or 429, Copperminer
+stops direct metadata requests rather than retrying the challenge. To import
+a browser-accessible gallery:
 
 1. Open the required gallery page in your regular browser and complete any
    verification presented by the site.
@@ -235,7 +249,7 @@ pages are reported by URL, not silently counted as zero images. Reimport a
 page to update its snapshot, or use **Forget saved HTML** for that exact URL
 to remove it. Only metadata is imported; downloaded media is unaffected.
 
-Media files are still retrieved by the normal HTTP downloader. If the site
+In manual fallback mode, media files are still retrieved by the normal HTTP downloader. If the site
 also denies image requests, Copperminer stops the queue. Browser HTML import
 does not bypass site access restrictions, transfer browser cookies, or
 guarantee access to originals. JavaScript-only galleries, locally rewritten
