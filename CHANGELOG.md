@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.9 — 2026-12-01
+
+### Added
+
+- Import browser-saved AvPGalaxy gallery HTML when automated metadata requests are denied. Retain per-page snapshots across discovery and download preparation, including offline pagination.
+- Report the exact missing page URL and reject verification pages or unsupported saved markup. Allow individual imported snapshots to be removed.
+
+### Fixed
+
+- Stop further AvPGalaxy media requests after HTTP 403 or 429 to avoid repeated requests to a restricted host.
+
+### Limitations
+
+- Browser HTML import does not transfer browser authentication or guarantee media access. Actual gallery markup and media retrieval remain unverified where the site denies automated requests.
+
 ## 0.4.8 — 2026-12-01
 
 ### Added
