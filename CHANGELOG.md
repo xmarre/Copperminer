@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.8 — 2026-12-01
+
+### Added
+
+- Discover AvPGalaxy movie gallery indexes and individual albums, following explicit album pagination and extracting direct full-size image links without per-image page requests.
+- Reuse the existing download queue, caching, minimum-resolution filtering and cancellation controls. Deduplicate original links, exclude known thumbnail derivatives, and handle colliding filenames.
+
+### Validation and limitations
+
+- Synthetic regression fixtures cover album discovery, pagination, image selection, filename handling and download integration. Live compatibility and completeness remain unverified where AvPGalaxy denies automated access or uses unrecognized markup.
+
 ## 0.4.7 — 2026-11-17
 
 ### Added
