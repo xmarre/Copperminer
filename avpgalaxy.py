@@ -1,11 +1,14 @@
 """Direct-image galleries and movie gallery indexes on AvPGalaxy."""
 import hashlib
+import os
+import tempfile
+from pathlib import Path
 import posixpath
 import re
 from collections import Counter, deque
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, UnicodeDammit
 import requests
 
 
@@ -13,6 +16,83 @@ HOSTS = {"avpgalaxy.net", "www.avpgalaxy.net"}
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".avif"}
 PAGE_KEYS = {"page", "paged", "pagenum", "gallerypage", "nggpage", "gpage", "pg"}
 PAGE_PATH = re.compile(r"/page/\d+/?$", re.I)
+
+
+class BrowserHTMLRequired(requests.RequestException):
+    """Metadata cannot be retrieved or an offline snapshot is missing."""
+
+    def __init__(self, url, reason):
+        self.url = url
+        super().__init__(f"{reason}: {url}. Open the page in your browser, save "
+                         "the actual gallery as HTML only, and use AvPGalaxy HTML.")
+
+
+def _snapshot_path(directory, url):
+    if not is_gallery_url(url):
+        raise ValueError("Enter the exact AvPGalaxy gallery page URL first.")
+    # www and bare hostname aliases use the same snapshot. Keep path and
+    # query page identity distinct, and discard fragments.
+    key = repr(_page_key(url)).encode("utf-8")
+    return Path(directory) / "avpgalaxy-html" / (hashlib.sha256(key).hexdigest() + ".html")
+
+
+def has_snapshot(directory, url):
+    return _snapshot_path(directory, url).is_file()
+
+
+def forget_snapshot(directory, url):
+    _snapshot_path(directory, url).unlink(missing_ok=True)
+
+
+def import_snapshot(directory, url, raw_html):
+    """Validate a browser-saved HTML document before atomically storing it."""
+    path = _snapshot_path(directory, url)
+    html = UnicodeDammit(raw_html, is_html=True).unicode_markup
+    if not html:
+        raise ValueError("The saved HTML file is empty or could not be decoded.")
+    soup = BeautifulSoup(html, "html.parser")
+    title = soup.title.get_text(" ", strip=True).casefold() if soup.title else ""
+    if ("just a moment" in title or "attention required" in title
+            or soup.select_one("#challenge-form, #cf-challenge-running, #challenge-running")):
+        raise ValueError("This is a Cloudflare challenge, not the gallery. Save the gallery after browser verification.")
+    # WordPress canonical URLs can omit pagination parameters. Check the
+    # album identity, but the user must supply the actual page URL.
+    for tag in soup.select('link[rel=canonical][href], meta[property="og:url"][content]'):
+        source = tag.get("href") or tag.get("content")
+        if not source or not is_gallery_url(urljoin(url, source)) or _album_path(urljoin(url, source)) != _album_path(url):
+            raise ValueError("Saved HTML identifies a different gallery. Use the exact source page URL.")
+    content, _ = _content(html)
+    if not _child_albums(content, url) and not any(_direct_images(content, url)):
+        raise ValueError("No supported gallery links found in the saved HTML. Save as HTML only, not a local web-page bundle or a challenge.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                         dir=path.parent, delete=False) as file:
+            temporary = file.name
+            file.write(html)
+        os.replace(temporary, path)
+        temporary = None
+    finally:
+        if temporary is not None:
+            os.unlink(temporary)
+
+
+def fetch_metadata(directory, url, live_fetch, log, offline=False):
+    """Prefer explicit imports; never retry the network in an offline scan."""
+    path = _snapshot_path(directory, url)
+    if path.is_file():
+        log(f"Using browser-saved AvPGalaxy HTML: {url}")
+        return path.read_text(encoding="utf-8")
+    if offline:
+        raise BrowserHTMLRequired(url, "Missing saved AvPGalaxy page")
+    try:
+        return live_fetch(url)
+    except requests.HTTPError as exc:
+        response = exc.response
+        if response is not None and response.status_code in {403, 429}:
+            raise BrowserHTMLRequired(url, f"AvPGalaxy metadata returned HTTP {response.status_code}") from exc
+        raise
 
 
 def is_gallery_url(url):
@@ -59,7 +139,7 @@ def _image_url(base, raw):
     parts = path.lower().split("/")
     if posixpath.splitext(name)[1] not in IMAGE_SUFFIXES:
         return None
-    if (any(part in {"thumbs", "thumbnails", "thumb", "cache", "themes", "plugins",
+    if (any(part.endswith("_files") or part in {"thumbs", "thumbnails", "thumb", "cache", "themes", "plugins",
                      "icons", "avatars"} for part in parts)
             or name.startswith(("thumb_", "thumb-", "thumbnail_", "thumbnail-"))
             or re.search(r"-\d+x\d+\.[a-z]+$", name)):
