@@ -4278,9 +4278,7 @@ def _rip_avpgalaxy_browser(selected_albums, output_root, log, stop_flag, min_wid
             log(f"\nScraping album in browser: {album_name}")
             try:
                 entries = avpgalaxy.image_entries(album_url, browser.metadata, sanitize_name)
-            except avpgalaxy_browser.BrowserBlocked:
-                raise
-            except PacingCancelled:
+            except (avpgalaxy_browser.BrowserError, PacingCancelled):
                 raise
             except requests.RequestException as exc:
                 errors += 1
@@ -4295,9 +4293,13 @@ def _rip_avpgalaxy_browser(selected_albums, output_root, log, stop_flag, min_wid
                         browser, candidates[0], referer, folder, filename,
                         min_width, min_height,
                     )
-                except (avpgalaxy_browser.BrowserBlocked, PacingCancelled):
+                except (avpgalaxy_browser.BrowserMediaError, OSError, ValueError) as exc:
+                    errors += 1
+                    log(f"  [{idx}/{len(entries)}] Failed {filename}: {exc}")
+                    continue
+                except (avpgalaxy_browser.BrowserError, PacingCancelled):
                     raise
-                except (requests.RequestException, OSError, ValueError) as exc:
+                except requests.RequestException as exc:
                     errors += 1
                     log(f"  [{idx}/{len(entries)}] Failed {filename}: {exc}")
                     continue
@@ -4917,6 +4919,7 @@ class GalleryRipperApp(tb.Window):
             messagebox.showerror("AvPGalaxy HTML import failed", str(exc))
             return
         self.log(f"Saved AvPGalaxy browser HTML for: {url}")
+        self.avp_browser_var.set(False)
         self.discover_albums()
 
     def forget_avpgalaxy_html(self):
