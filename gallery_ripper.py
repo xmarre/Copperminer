@@ -2987,6 +2987,26 @@ def _build_url_map(node, mapping=None):
     return mapping
 
 
+def _avpgalaxy_fetcher(root_url, pages, log, quick_scan, stop_flag):
+    # A browser-imported root explicitly selects offline metadata discovery.
+    # Individual imported album pages are also shared across gallery roots.
+    offline = avpgalaxy.has_snapshot(CACHE_DIR, root_url)
+
+    def fetch(url):
+        if stop_flag is not None and stop_flag.is_set():
+            raise PacingCancelled("AvPGalaxy discovery cancelled")
+        return avpgalaxy.fetch_metadata(
+            CACHE_DIR, url,
+            lambda target: fetch_html_cached(
+                target, pages, log=log, quick_scan=quick_scan,
+                stop_flag=stop_flag, referer="",
+            )[0],
+            log, offline=offline,
+        )
+
+    return fetch
+
+
 def discover_or_load_gallery_tree(
     root_url,
     log,
@@ -3027,10 +3047,7 @@ def discover_or_load_gallery_tree(
         )
     elif site_type == "avpgalaxy":
         tree = avpgalaxy.discover_tree(
-            root_url, lambda url: fetch_html_cached(
-                url, pages, log=log, quick_scan=quick_scan, stop_flag=stop_flag,
-                referer="",
-            )[0],
+            root_url, _avpgalaxy_fetcher(root_url, pages, log, quick_scan, stop_flag),
         )
     elif site_type == "imdb":
         tree = imdb_gallery.discover_tree(
@@ -3845,7 +3862,7 @@ def download_image_candidates(candidate_urls, output_dir, log, index=None, total
                 )
                 if abort_on_block and r.status_code in {403, 429}:
                     log(
-                        f"HTTP {r.status_code} from {candidate}; stopping Coppermine "
+                        f"HTTP {r.status_code} from {candidate}; stopping "
                         "downloads to avoid further requests to a restricted host."
                     )
                     if stop_flag is not None:
@@ -4274,6 +4291,8 @@ def _rip_galleries_impl(selected_albums, output_root, log, root_url, quick_scan=
                 f"{workers} to avoid parallel requests."
             )
             workers = 1
+    if site_type == "avpgalaxy" and stop_flag is None:
+        stop_flag = threading.Event()
     log(
         "Will download {} album(s): {}".format(
             len(selected_albums), ["/".join(a[2]) for a in selected_albums]
@@ -4385,10 +4404,8 @@ def _rip_galleries_impl(selected_albums, output_root, log, root_url, quick_scan=
                 )
             elif site_type == "avpgalaxy":
                 image_entries = avpgalaxy.image_entries(
-                    album_url, lambda url: fetch_html_cached(
-                        url, pages, log=log, quick_scan=quick_scan, stop_flag=stop_flag,
-                        referer="",
-                    )[0], sanitize_name,
+                    album_url, _avpgalaxy_fetcher(root_url, pages, log, quick_scan, stop_flag),
+                    sanitize_name,
                 )
             elif site_type == "yandex":
                 image_entries = yandex_result_image_entries(album_url, log=log)
@@ -4403,6 +4420,16 @@ def _rip_galleries_impl(selected_albums, output_root, log, root_url, quick_scan=
                     min_width=min_width, min_height=min_height,
                     skipped_stats=metadata_stats,
                 )
+        except avpgalaxy.BrowserHTMLRequired as exc:
+            log(f"  Skipping unavailable album: {album_name}: {exc}")
+            if exc.blocked:
+                log("AvPGalaxy metadata access restricted; stopping further album requests.")
+                save_page_cache(root_url, tree, pages)
+                return
+            continue
+        except PacingCancelled:
+            log("Download stopped by user.")
+            return
         except imdb_gallery.IMDbError as exc:
             if stop_flag and stop_flag.is_set():
                 log("Download stopped by user.")
@@ -4473,7 +4500,7 @@ def _rip_galleries_impl(selected_albums, output_root, log, root_url, quick_scan=
             target=threaded_download_worker,
             args=(
                 q, log, stop_flag, mimic_human, min_width, min_height,
-                site_type == "coppermine", site_type == "avpgalaxy",
+                site_type in {"coppermine", "avpgalaxy"}, site_type == "avpgalaxy",
             ),
         )
         t.daemon = True
@@ -4534,6 +4561,12 @@ class GalleryRipperApp(tb.Window):
         ttk.Button(urlf, text="Yandex Search", command=self.discover_yandex_from_url).pack(side="left", padx=(5, 0))
         ttk.Button(urlf, text="Yandex HTML", command=self.import_yandex_html).pack(side="left", padx=(5, 0))
         ttk.Button(urlf, text="History", command=self.show_history).pack(side="left", padx=(5, 0))
+
+        avpf = ttk.Frame(control_frame)
+        avpf.pack(fill="x", pady=(5, 0))
+        ttk.Label(avpf, text="AvPGalaxy:").pack(side="left")
+        ttk.Button(avpf, text="AvPGalaxy HTML", command=self.import_avpgalaxy_html).pack(side="left", padx=(5, 0))
+        ttk.Button(avpf, text="Forget saved HTML", command=self.forget_avpgalaxy_html).pack(side="left", padx=(5, 0))
 
         archivef = ttk.Frame(control_frame)
         archivef.pack(fill="x", pady=(5, 0))
@@ -4796,6 +4829,60 @@ class GalleryRipperApp(tb.Window):
             return
         self.url_var.set(YANDEX_HTML_PREFIX + path)
         self.discover_albums()
+
+    def _avpgalaxy_import_allowed(self):
+        if any(thread and thread.is_alive() for thread in (self.discovery_thread, self.download_thread)):
+            messagebox.showwarning("Operation running", "Stop the current operation before changing saved gallery HTML.")
+            return False
+        if not avpgalaxy.is_gallery_url(self.url_var.get().strip()):
+            messagebox.showwarning("Missing gallery URL", "Enter the exact AvPGalaxy page URL in the URL field.")
+            return False
+        return True
+
+    def import_avpgalaxy_html(self):
+        if not self._avpgalaxy_import_allowed():
+            return
+        url = self.url_var.get().strip()
+        path = filedialog.askopenfilename(
+            title="Import AvPGalaxy page saved as HTML only",
+            filetypes=[("HTML files", "*.html *.htm"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            with open(path, "rb") as file:
+                avpgalaxy.import_snapshot(CACHE_DIR, url, file.read())
+        except (ValueError, OSError) as exc:
+            messagebox.showerror("AvPGalaxy HTML import failed", str(exc))
+            return
+        self.log(f"Saved AvPGalaxy browser HTML for: {url}")
+        self.discover_albums()
+
+    def forget_avpgalaxy_html(self):
+        if not self._avpgalaxy_import_allowed():
+            return
+        url = self.url_var.get().strip()
+        if not messagebox.askyesno("Forget saved HTML", "Remove the imported HTML snapshot for this exact page? Downloaded media is unaffected."):
+            return
+        try:
+            avpgalaxy.forget_snapshot(CACHE_DIR, url)
+        except OSError as exc:
+            messagebox.showerror("Cannot remove saved HTML", str(exc))
+            return
+        self.log(f"Removed imported AvPGalaxy HTML for: {url}")
+
+    def handle_avpgalaxy_blocked(self, err):
+        self.log(f"Discovery failed: {err}")
+        if messagebox.askyesno(
+            "AvPGalaxy browser HTML required",
+            f"{err}\n\n"
+            "Paste this exact page URL into Copperminer, save the gallery from "
+            "your browser as HTML only (not the verification page), and click AvPGalaxy HTML. "
+            "For a multi-page album, import each missing page. "
+            "Image downloads remain subject to the site's access restrictions.\n\n"
+            "Open the required page in your browser?",
+        ):
+            webbrowser.open(err.url)
 
     def _archive_data_for_url(self, url):
         identity = fourchan_thread_identity(url)
@@ -5410,6 +5497,8 @@ class GalleryRipperApp(tb.Window):
                 self.after(0, lambda: self.log("Discovery complete."))
         except PacingCancelled:
             self.after(0, lambda: self.log("Discovery stopped by user."))
+        except avpgalaxy.BrowserHTMLRequired as e:
+            self.after(0, lambda err=e: self.handle_avpgalaxy_blocked(err))
         except YandexBlockedError as e:
             self.after(0, lambda err=e: self.handle_yandex_blocked(err))
         except archived_moe.ArchiveAccessBlockedError as e:
