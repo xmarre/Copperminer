@@ -214,9 +214,32 @@ movie galleries or request a detail page or HEAD probe for every image.
 An album without extractable original links reports an error instead of
 being treated as an empty successful scan.
 
-Only publicly accessible server-rendered gallery markup is supported.
-Access restrictions, JavaScript-only galleries, and unrecognized markup
-may prevent extraction.
+**If AvPGalaxy returns HTTP 403 or 429:** Copperminer stops automated metadata
+requests rather than retrying the challenge. To import a browser-accessible
+gallery:
+
+1. Open the required gallery page in your regular browser and complete any
+   verification presented by the site.
+2. Save the actual gallery page using **Save as → Webpage, HTML Only**.
+   Do not save the verification page, MHTML, or a complete webpage bundle.
+3. Put the exact source page URL in **Gallery Root URL**, then click
+   **AvPGalaxy HTML** and select the saved file.
+4. For a movie gallery index, import the desired album pages too. For albums
+   with pagination, repeat the import for every missing page URL reported
+   by Copperminer, then return to the original album or index URL.
+
+Imported pages are stored locally by page URL and shared across gallery
+roots. When the root has an imported snapshot, discovery and album metadata
+extraction use saved HTML only, including during a forced scan. Missing
+pages are reported by URL, not silently counted as zero images. Reimport a
+page to update its snapshot, or use **Forget saved HTML** for that exact URL
+to remove it. Only metadata is imported; downloaded media is unaffected.
+
+Media files are still retrieved by the normal HTTP downloader. If the site
+also denies image requests, Copperminer stops the queue. Browser HTML import
+does not bypass site access restrictions, transfer browser cookies, or
+guarantee access to originals. JavaScript-only galleries, locally rewritten
+links, and unrecognized markup may prevent extraction.
 
 ### IMDb Usage
 
