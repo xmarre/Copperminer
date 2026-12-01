@@ -3,13 +3,11 @@
 Uses a dedicated Chrome/Edge profile, with manual site verification only.
 All Playwright objects are confined to the calling job's thread.
 """
-import base64
 import io
 import os
 from pathlib import Path
 import tempfile
 import time
-from urllib.parse import urlsplit
 
 import requests
 from PIL import Image
@@ -46,7 +44,7 @@ class BrowserSession:
         self.profile = str(Path(directory).resolve() / "avpgalaxy-browser")
         self.log = log
         self.stop = stop
-        self.driver = self.context = self.page = None
+        self.driver = self.context = self.page = self.media_page = None
         self._last_request = 0.0
 
     def __enter__(self):
@@ -70,6 +68,7 @@ class BrowserSession:
             if self.context is None:
                 raise BrowserError("Could not open Chrome or Edge. Install a supported browser and close any existing Copperminer browser window.")
             self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
+            self.media_page = self.context.new_page()
             self.log("AvPGalaxy browser opened. Complete any site verification in this window; do not close it while the job runs.")
             return self
         except Exception:
@@ -79,7 +78,10 @@ class BrowserSession:
     def __exit__(self, *_):
         try:
             if self.context is not None:
-                self.context.close()
+                try:
+                    self.context.close()
+                except self.error_type:
+                    pass
         finally:
             if self.driver is not None:
                 self.driver.stop()
@@ -126,6 +128,8 @@ class BrowserSession:
                 if _same_page(url, current) and not challenge:
                     html = self.page.content()
                     content, _ = avpgalaxy._content(html)
+                    if status == 403 and not announced:
+                        raise BrowserBlocked(f"Browser access denied (HTTP 403): {url}")
                     if avpgalaxy._child_albums(content, url) or any(avpgalaxy._direct_images(content, url)):
                         return html
                     if status in (403, 429):
@@ -144,48 +148,28 @@ class BrowserSession:
                 raise BrowserError(f"Browser closed or navigation interrupted: {url}") from exc
 
     def media(self, url, referer):
-        """Read one original through the browser's normal same-origin fetch."""
+        """Read an original through a regular browser image navigation."""
         if not _valid_media(url) or not avpgalaxy.is_gallery_url(referer):
             raise BrowserError("Invalid browser media URL or referer")
-        # Browser fetch needs a document on the image's origin. Navigate to
-        # the source gallery once, then reuse it for all same-origin images.
-        if not _same_page(referer, self.page.url) or urlsplit(url).netloc != urlsplit(self.page.url).netloc:
-            self.metadata(referer)
-        if (urlsplit(url).scheme, urlsplit(url).netloc) != (
-                urlsplit(self.page.url).scheme, urlsplit(self.page.url).netloc):
-            raise BrowserError(f"Image is not on the gallery origin: {url}")
         self._pace()
         try:
-            result = self.page.evaluate(
-                """async (url) => {
-                    const controller = new AbortController();
-                    const timer = setTimeout(() => controller.abort(), 45000);
-                    try {
-                        const r = await fetch(url, {credentials: 'same-origin',
-                            redirect: 'error', signal: controller.signal});
-                        const type = r.headers.get('content-type') || '';
-                        if (!r.ok || !type.toLowerCase().startsWith('image/'))
-                            return {status: r.status, type};
-                        const blob = await r.blob();
-                        const data = await new Promise((resolve, reject) => {
-                            const reader = new FileReader();
-                            reader.onload = () => resolve(reader.result.split(',')[1]);
-                            reader.onerror = reject;
-                            reader.readAsDataURL(blob);
-                        });
-                        return {status: r.status, type, data};
-                    } finally { clearTimeout(timer); }
-                }""", url,
-            )
+            response = self.media_page.goto(url, referer=referer,
+                                            wait_until="load", timeout=45000)
+            _check_stop(self.stop)
+            if response is None:
+                raise BrowserError(f"No browser media response: {url}")
+            if response.status in (403, 429):
+                raise BrowserBlocked(f"Browser media access denied (HTTP {response.status}): {url}")
+            if not _valid_media(response.url):
+                raise BrowserError(f"Media redirected outside supported original URLs: {url}")
+            if not response.ok or not response.headers.get("content-type", "").lower().startswith("image/"):
+                raise BrowserError(f"Browser response is not an image (HTTP {response.status}): {url}")
+            data = response.body()
+            _check_stop(self.stop)
+            return data
         except self.error_type as exc:
             _check_stop(self.stop)
-            raise BrowserError(f"Browser media request failed: {url}") from exc
-        _check_stop(self.stop)
-        if result["status"] in (403, 429):
-            raise BrowserBlocked(f"Browser media access denied (HTTP {result['status']}): {url}")
-        if not result.get("data"):
-            raise BrowserError(f"Browser response is not an image (HTTP {result['status']}): {url}")
-        return base64.b64decode(result["data"], validate=True)
+            raise BrowserError(f"Browser media navigation failed: {url}") from exc
 
 
 def download_one(browser, url, referer, folder, name, min_width=0, min_height=0):
@@ -206,12 +190,12 @@ def download_one(browser, url, referer, folder, name, min_width=0, min_height=0)
             temporary = file.name
             file.write(data)
         _check_stop(browser.stop)
-        # Exclusive publication on the same filesystem; no replacement of
-        # an existing image if a concurrent process created the destination.
-        try:
-            os.link(temporary, path)
-        except FileExistsError:
+        # Match the regular downloader's atomic publication semantics;
+        # browser downloads are sequential, and exFAT need not support links.
+        if path.exists():
             return "existing", 0
+        os.replace(temporary, path)
+        temporary = None
         return "downloaded", len(data)
     finally:
         if temporary is not None:
