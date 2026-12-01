@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.10 — 2026-12-01
+
+### Added
+
+- Use a visible Chrome or Edge browser session by default for AvPGalaxy discovery and downloads. Traverse selected subgalleries and pagination without manual HTML exports, and reuse a dedicated local browser profile between jobs.
+- Retrieve original image bytes through the browser, validate image content and dimensions, skip existing files and publish completed files atomically. Prompt for Playwright installation if required.
+- Retain manual HTML import as a fallback. Site verification remains manual; denied requests stop the browser job. Live AvPGalaxy access and gallery completeness are not guaranteed.
+
 ## 0.4.9 — 2026-12-01
 
 ### Added
