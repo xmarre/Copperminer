@@ -24,6 +24,10 @@ class BrowserBlocked(BrowserError):
     pass
 
 
+class BrowserMediaError(BrowserError):
+    """One invalid or missing image; the browser is still usable."""
+
+
 def _check_stop(stop):
     if stop is not None and stop.is_set():
         raise PacingCancelled("AvPGalaxy browser operation cancelled")
@@ -52,7 +56,7 @@ class BrowserSession:
         try:
             from playwright.sync_api import sync_playwright, Error
         except ImportError as exc:
-            raise BrowserError("Browser support is not installed. Click Install browser support in Copperminer.") from exc
+            raise BrowserError("Browser support is not installed. Enable Use browser session in Copperminer and accept the installation prompt.") from exc
         self.error_type = Error
         try:
             self.driver = sync_playwright().start()
@@ -68,7 +72,6 @@ class BrowserSession:
             if self.context is None:
                 raise BrowserError("Could not open Chrome or Edge. Install a supported browser and close any existing Copperminer browser window.")
             self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
-            self.media_page = self.context.new_page()
             self.log("AvPGalaxy browser opened. Complete any site verification in this window; do not close it while the job runs.")
             return self
         except Exception:
@@ -85,7 +88,7 @@ class BrowserSession:
         finally:
             if self.driver is not None:
                 self.driver.stop()
-            self.context = self.driver = self.page = None
+            self.context = self.driver = self.page = self.media_page = None
 
     def _pace(self):
         # Sequential requests with a conservative minimum interval.
@@ -110,6 +113,10 @@ class BrowserSession:
         if not avpgalaxy.is_gallery_url(url):
             raise BrowserError("Refusing non-gallery navigation")
         self.log(f"Browser gallery: {url}")
+        try:
+            self.page.bring_to_front()
+        except self.error_type as exc:
+            raise BrowserError("Browser window was closed.") from exc
         response = self._navigate(url)
         status = response.status if response else None
         if status == 429:
@@ -138,6 +145,7 @@ class BrowserSession:
                 if not challenge:
                     raise BrowserBlocked(f"Browser did not reach the requested gallery: {url}")
                 if not announced:
+                    self.page.bring_to_front()
                     self.log("Site verification required. Complete it manually in the browser window.")
                     announced = True
                 if time.monotonic() >= deadline:
@@ -153,17 +161,19 @@ class BrowserSession:
             raise BrowserError("Invalid browser media URL or referer")
         self._pace()
         try:
+            if self.media_page is None:
+                self.media_page = self.context.new_page()
             response = self.media_page.goto(url, referer=referer,
                                             wait_until="load", timeout=45000)
             _check_stop(self.stop)
             if response is None:
-                raise BrowserError(f"No browser media response: {url}")
+                raise BrowserMediaError(f"No browser media response: {url}")
             if response.status in (403, 429):
                 raise BrowserBlocked(f"Browser media access denied (HTTP {response.status}): {url}")
             if not _valid_media(response.url):
-                raise BrowserError(f"Media redirected outside supported original URLs: {url}")
+                raise BrowserMediaError(f"Media redirected outside supported original URLs: {url}")
             if not response.ok or not response.headers.get("content-type", "").lower().startswith("image/"):
-                raise BrowserError(f"Browser response is not an image (HTTP {response.status}): {url}")
+                raise BrowserMediaError(f"Browser response is not an image (HTTP {response.status}): {url}")
             data = response.body()
             _check_stop(self.stop)
             return data
