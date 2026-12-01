@@ -4293,13 +4293,13 @@ def _rip_avpgalaxy_browser(selected_albums, output_root, log, stop_flag, min_wid
                         browser, candidates[0], referer, folder, filename,
                         min_width, min_height,
                     )
-                except (avpgalaxy_browser.BrowserMediaError, OSError, ValueError) as exc:
+                except avpgalaxy_browser.BrowserMediaError as exc:
                     errors += 1
                     log(f"  [{idx}/{len(entries)}] Failed {filename}: {exc}")
                     continue
                 except (avpgalaxy_browser.BrowserError, PacingCancelled):
                     raise
-                except requests.RequestException as exc:
+                except (OSError, ValueError) as exc:
                     errors += 1
                     log(f"  [{idx}/{len(entries)}] Failed {filename}: {exc}")
                     continue
@@ -5545,7 +5545,7 @@ class GalleryRipperApp(tb.Window):
         if self.discovery_thread and self.discovery_thread.is_alive():
             messagebox.showinfo("Discovery running", "Please wait for the current discovery to finish.")
             return
-        browser_options = self._avp_browser_options(url)
+        browser_options = self._avp_browser_options(url) if avpgalaxy.is_gallery_url(url) else (False, False)
         if browser_options is None:
             return
         avp_browser, install_browser = browser_options
@@ -5842,7 +5842,7 @@ class GalleryRipperApp(tb.Window):
         quick_scan = bool(self.quick_scan_var.get())
         root_url = self.url_var.get().strip()
         archive_data = self._archive_data_for_url(root_url)
-        browser_options = self._avp_browser_options(root_url)
+        browser_options = self._avp_browser_options(root_url) if avpgalaxy.is_gallery_url(root_url) else (False, False)
         if browser_options is None:
             return
         avp_browser, install_browser = browser_options
