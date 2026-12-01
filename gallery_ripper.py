@@ -6,6 +6,8 @@ import imdb_gallery
 import archived_moe
 import fourchan_links
 import avpgalaxy
+import avpgalaxy_browser
+import importlib.util
 from request_pacing import PacedSession, PacingCancelled, retry_after_seconds
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin, urlparse, urlunparse, quote, unquote, parse_qs, urlencode
@@ -3015,6 +3017,7 @@ def discover_or_load_gallery_tree(
     yandex_reuse_browser_cookies=False,
     stop_flag=None,
     archive_data=None,
+    avp_browser=False,
 ):
     """Discover galleries using cached pages when possible."""
     pages, cached_tree = load_page_cache(root_url)
@@ -3046,9 +3049,13 @@ def discover_or_load_gallery_tree(
             cached_nodes=cached_nodes,
         )
     elif site_type == "avpgalaxy":
-        tree = avpgalaxy.discover_tree(
-            root_url, _avpgalaxy_fetcher(root_url, pages, log, quick_scan, stop_flag),
-        )
+        if avp_browser:
+            with avpgalaxy_browser.BrowserSession(CACHE_DIR, log, stop_flag) as browser:
+                tree = avpgalaxy.discover_tree(root_url, browser.metadata)
+        else:
+            tree = avpgalaxy.discover_tree(
+                root_url, _avpgalaxy_fetcher(root_url, pages, log, quick_scan, stop_flag),
+            )
     elif site_type == "imdb":
         tree = imdb_gallery.discover_tree(
             root_url, session, pages, log=log, quick_scan=quick_scan,
@@ -4262,8 +4269,60 @@ def threaded_download_worker(download_queue, log, stop_flag, polite=False,
             download_queue.task_done()
 
 
-def rip_galleries(selected_albums, output_root, log, root_url, quick_scan=True, mimic_human=False, stop_flag=None, workers=None, archive_data=None, min_width=0, min_height=0):
+def _rip_avpgalaxy_browser(selected_albums, output_root, log, stop_flag, min_width, min_height):
+    """Traverse selected albums and retrieve originals in one visible browser."""
+    downloaded = existing = skipped = errors = total_bytes = 0
+    with avpgalaxy_browser.BrowserSession(CACHE_DIR, log, stop_flag) as browser:
+        for album_name, album_url, album_path in selected_albums:
+            avpgalaxy_browser._check_stop(stop_flag)
+            log(f"\nScraping album in browser: {album_name}")
+            try:
+                entries = avpgalaxy.image_entries(album_url, browser.metadata, sanitize_name)
+            except avpgalaxy_browser.BrowserBlocked:
+                raise
+            except PacingCancelled:
+                raise
+            except requests.RequestException as exc:
+                errors += 1
+                log(f"Unable to read album {album_name}: {exc}")
+                continue
+            folder = os.path.join(output_root, *[sanitize_name(p) for p in album_path])
+            log(f"  Found {len(entries)} original image links in {album_name}.")
+            for idx, (_, candidates, referer, filename) in enumerate(entries, 1):
+                avpgalaxy_browser._check_stop(stop_flag)
+                try:
+                    result, size = avpgalaxy_browser.download_one(
+                        browser, candidates[0], referer, folder, filename,
+                        min_width, min_height,
+                    )
+                except (avpgalaxy_browser.BrowserBlocked, PacingCancelled):
+                    raise
+                except (requests.RequestException, OSError, ValueError) as exc:
+                    errors += 1
+                    log(f"  [{idx}/{len(entries)}] Failed {filename}: {exc}")
+                    continue
+                if result == "downloaded":
+                    downloaded += 1
+                    total_bytes += size
+                elif result == "existing":
+                    existing += 1
+                else:
+                    skipped += 1
+                log(f"  [{idx}/{len(entries)}] {result}: {filename}")
+    log(f"Browser downloads: {downloaded} new, {existing} existing, "
+        f"{skipped} undersized, {errors} errors; {total_bytes / (1024 * 1024):.1f} MiB.")
+
+
+def rip_galleries(selected_albums, output_root, log, root_url, quick_scan=True, mimic_human=False, stop_flag=None, workers=None, archive_data=None, min_width=0, min_height=0, avp_browser=False):
     """Run one download job under its selected request-pacing policy."""
+    if avp_browser and select_adapter_for_url(root_url) == "avpgalaxy":
+        try:
+            return _rip_avpgalaxy_browser(
+                selected_albums, output_root, log, stop_flag, min_width, min_height,
+            )
+        except PacingCancelled:
+            log("Browser download stopped by user.")
+            return
     with session.polite_mode(mimic_human):
         return _rip_galleries_impl(
             selected_albums, output_root, log, root_url,
@@ -4565,6 +4624,8 @@ class GalleryRipperApp(tb.Window):
         avpf = ttk.Frame(control_frame)
         avpf.pack(fill="x", pady=(5, 0))
         ttk.Label(avpf, text="AvPGalaxy:").pack(side="left")
+        self.avp_browser_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(avpf, text="Use browser session", variable=self.avp_browser_var).pack(side="left", padx=(5, 0))
         ttk.Button(avpf, text="AvPGalaxy HTML", command=self.import_avpgalaxy_html).pack(side="left", padx=(5, 0))
         ttk.Button(avpf, text="Forget saved HTML", command=self.forget_avpgalaxy_html).pack(side="left", padx=(5, 0))
 
@@ -5441,6 +5502,38 @@ class GalleryRipperApp(tb.Window):
         self.discover_albums()
 
 
+    def _avp_browser_options(self, url):
+        """Return the browser-mode and dependency-install choices for a job."""
+        enabled = avpgalaxy.is_gallery_url(url) and bool(self.avp_browser_var.get())
+        if not enabled:
+            return False, False
+        if any(thread and thread.is_alive() for thread in (self.discovery_thread, self.download_thread)):
+            messagebox.showwarning("Operation running", "Finish the current operation before opening another AvPGalaxy browser session.")
+            return None
+        install = importlib.util.find_spec("playwright") is None
+        if install and not messagebox.askyesno(
+            "Install browser support",
+            "Install the Playwright Python package in Copperminer's environment? "
+            "This uses your installed Chrome or Edge with a separate browser profile. "
+            "Installation is required only once.",
+        ):
+            return None
+        return True, install
+
+    def _install_avp_browser(self, install):
+        if not install:
+            return
+        self.thread_safe_log("Installing browser support...")
+        try:
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "playwright>=1.50,<2"],
+                check=True, capture_output=True, text=True, timeout=180,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(f"Browser support installation failed: {exc}") from exc
+        importlib.invalidate_caches()
+        self.thread_safe_log("Browser support installed.")
+
     def discover_albums(self):
         url = self.url_var.get().strip()
         if not url:
@@ -5449,6 +5542,10 @@ class GalleryRipperApp(tb.Window):
         if self.discovery_thread and self.discovery_thread.is_alive():
             messagebox.showinfo("Discovery running", "Please wait for the current discovery to finish.")
             return
+        browser_options = self._avp_browser_options(url)
+        if browser_options is None:
+            return
+        avp_browser, install_browser = browser_options
         self.thread_safe_log(f"Discovering albums from: {url}")
         self.tree.delete(*self.tree.get_children())
         quick = self.quick_scan_var.get()
@@ -5458,14 +5555,15 @@ class GalleryRipperApp(tb.Window):
         polite = bool(self.mimic_var.get())
         self.discovery_thread = threading.Thread(
             target=self.do_discover,
-            args=(url, quick, reuse_browser_cookies, polite, archive_data),
+            args=(url, quick, reuse_browser_cookies, polite, archive_data, avp_browser, install_browser),
             daemon=True,
         )
         self.discovery_thread.start()
         self.update_nav_buttons()
 
-    def do_discover(self, url, quick, reuse_browser_cookies=False, polite=False, archive_data=None):
+    def do_discover(self, url, quick, reuse_browser_cookies=False, polite=False, archive_data=None, avp_browser=False, install_browser=False):
         try:
+            self._install_avp_browser(install_browser)
             with session.polite_mode(polite):
                 tree_data = discover_or_load_gallery_tree(
                     url,
@@ -5475,6 +5573,7 @@ class GalleryRipperApp(tb.Window):
                     yandex_reuse_browser_cookies=reuse_browser_cookies,
                     stop_flag=self.discovery_stop_flag,
                     archive_data=archive_data,
+                    avp_browser=avp_browser,
                 )
             # Retain the successfully retrieved archive snapshot for download.
             # In particular, a live 4chan 404 that fell back to archived.moe
@@ -5740,11 +5839,16 @@ class GalleryRipperApp(tb.Window):
         quick_scan = bool(self.quick_scan_var.get())
         root_url = self.url_var.get().strip()
         archive_data = self._archive_data_for_url(root_url)
-        self.log(f"Starting download of {len(selected)} albums with {workers} workers...")
+        browser_options = self._avp_browser_options(root_url)
+        if browser_options is None:
+            return
+        avp_browser, install_browser = browser_options
+        self.log(f"Starting download of {len(selected)} albums with {1 if avp_browser else workers} workers...")
         self.download_thread = threading.Thread(
             target=self.download_worker,
             args=(selected, output_dir, root_url, workers, polite, quick_scan, archive_data),
-            kwargs={"min_width": min_width, "min_height": min_height},
+            kwargs={"min_width": min_width, "min_height": min_height,
+                    "avp_browser": avp_browser, "install_browser": install_browser},
             daemon=True,
         )
         self.download_thread.start()
@@ -5755,8 +5859,10 @@ class GalleryRipperApp(tb.Window):
         self.discovery_stop_flag.set()
 
     def download_worker(self, selected, output_dir, root_url, workers, polite,
-                        quick_scan, archive_data=None, min_width=0, min_height=0):
+                        quick_scan, archive_data=None, min_width=0, min_height=0,
+                        avp_browser=False, install_browser=False):
         try:
+            self._install_avp_browser(install_browser)
             rip_galleries(
                 selected,
                 output_dir,
@@ -5769,6 +5875,7 @@ class GalleryRipperApp(tb.Window):
                 archive_data=archive_data,
                 min_width=min_width,
                 min_height=min_height,
+                avp_browser=avp_browser,
             )
             self.log("All downloads finished or stopped!")
         except Exception as e:
