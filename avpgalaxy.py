@@ -72,13 +72,15 @@ def _content(html):
     content = (soup.select_one(".entry-content, .post-content, .page-content")
                or soup.select_one("main, [role=main], article, #content")
                or soup.body or soup)
+    title = soup.find("h1") or soup.find("title")
+    page_title = title.get_text(" ", strip=True) if title else ""
     for chrome in content.select(
         "nav, header, footer, aside, script, style, #comments, .comments-area, "
         ".sidebar, .breadcrumb, .breadcrumbs, .related-posts, .social-share"
     ):
-        chrome.decompose()
-    title = soup.find("h1") or soup.find("title")
-    return content, title.get_text(" ", strip=True) if title else ""
+        if chrome.parent is not None:
+            chrome.decompose()
+    return content, page_title
 
 
 def _direct_images(content, page):
@@ -88,11 +90,11 @@ def _direct_images(content, page):
         # Plain image links in the main content are also legitimate album links.
         candidates = [
             anchor.get("data-full"), anchor.get("data-full-url"),
-            anchor.get("data-fullsize"), anchor.get("data-large_image"),
+            anchor.get("data-fullsize"),
             img.get("data-full") if img else None,
             img.get("data-full-url") if img else None,
+            anchor.get("href"), anchor.get("data-large_image"),
             img.get("data-large_image") if img else None,
-            anchor.get("href"),
         ]
         for raw in candidates:
             url = _image_url(page, raw)
@@ -198,7 +200,16 @@ def discover_tree(root_url, fetch):
 
 def image_entries(album_url, fetch, sanitize_name):
     _, images = _scan(album_url, fetch)
-    names = [sanitize_name(posixpath.basename(unquote(urlsplit(url).path))) for url, _ in images]
+    names = []
+    for url, _ in images:
+        stem, ext = posixpath.splitext(posixpath.basename(unquote(urlsplit(url).path)))
+        # Retain legal filename characters and the original file extension.
+        # Windows device names are invalid even with an extension.
+        stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", stem).rstrip(" .")[:150]
+        stem = stem or sanitize_name(stem)
+        if re.fullmatch(r"(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])", stem.split(".")[0]):
+            stem = "_" + stem
+        names.append(stem + ext.lower())
     counts = Counter(name.casefold() for name in names)
     entries = []
     for (url, page), name in zip(images, names):
