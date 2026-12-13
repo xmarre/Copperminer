@@ -585,6 +585,7 @@ class Client:
                         "debugger": "Chrome could not keep the capture connection. Close DevTools for that tab and reconnect.",
                         "empty": "No supported media metadata was captured. Reload the target and browse its media.",
                         "cancelled": "Browser capture cancelled.",
+                        "rejected": "Instagram rejected a metadata request during capture. Capture stopped; resolve access or rate-limit requirements in Chrome.",
                     }
                     raise Intervention(messages.get(reason, "Browser capture failed. Reconnect and try again."))
                 if new_state not in ("ready", "recording", "finishing"):

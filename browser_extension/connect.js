@@ -337,7 +337,7 @@ function renderCapture(s) {
     failed: "Capture stopped. " + (s.reason || "Reconnect and start again."),
   };
   $("captureStatus").textContent = messages[s.state];
-  $("startCapture").disabled = s.state !== "ready";
+  $("startCapture").disabled = s.state !== "ready" || s.starting;
   $("finishCapture").disabled = s.state !== "recording";
   $("cancelCapture").disabled = !["ready", "recording", "finishing"].includes(s.state);
 }
