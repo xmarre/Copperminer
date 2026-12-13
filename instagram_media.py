@@ -196,7 +196,7 @@ def choose(item):
         or item.get("video_url")
     ):
         rows, audio = video_options(item)
-        return rows[0], audio
+        return dict(rows[0], selection=selection_signature(rows, audio)), audio
     photos = list((item.get("image_versions2") or {}).get("candidates") or [])
     photos.extend(item.get("display_resources") or [])
     if item.get("display_url"):
@@ -567,11 +567,30 @@ def signature(row):
     return sha256(json.dumps(key).encode()).hexdigest()
 
 
-def needs_upgrade(row, info):
+def selection_signature(rows, audio):
+    key = [
+        [(signature(row), row["dash"], row["requires_audio"]) for row in rows],
+        signature(audio) if audio else None,
+    ]
+    return sha256(json.dumps(key).encode()).hexdigest()
+
+
+def matches_attempt(row, info, quick=True):
+    return bool(
+        quick and row.get("selection")
+        and info.get("fallback_selection") == row["selection"]
+    )
+
+
+def needs_upgrade(row, info, quick=True):
     if row.get("requires_audio") and not info.get("audio"):
         return True
     if info.get("source") == signature(row):
         return False
+    if row.get("selection") and info.get("fallback_selection"):
+        # A full scan can retry even an unchanged fallback; a changed set
+        # must not inherit the old failure decision.
+        return not matches_attempt(row, info, quick)
     hdr, pixels, rate = score(row)[1:4]
     if hdr and info.get("hdr") is not True:
         return True
@@ -598,7 +617,10 @@ def fetch_video(client, item, tmp):
     path = tmp / "video"
     sound = tmp / "audio"
     last_error = None
-    for row in rows:
+    selection = selection_signature(rows, audio)
+    for index, row in enumerate(rows):
+        if index:
+            row = dict(row, fallback_selection=selection)
         try:
             if row["dash"] and audio and not ffmpeg():
                 raise Error("FFmpeg is required for separate audio.")
@@ -654,6 +676,8 @@ def transfer(client, item, base, minimum, *, verified=None, previous=None):
             path = candidate
             info = characteristics(path)
             info["source"] = signature(row)
+            if row.get("fallback_selection"):
+                info["fallback_selection"] = row["fallback_selection"]
             if previous:
                 comparison = compare_quality(info, previous)
                 audio_gain = info.get("audio") and not previous.get("audio")

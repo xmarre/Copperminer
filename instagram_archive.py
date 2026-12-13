@@ -33,6 +33,7 @@ from instagram_media import (
     incomplete_video,
     inspection_environment,
     measured_rank,
+    matches_attempt,
     needs_upgrade,
     signature,
     transfer,
@@ -347,7 +348,7 @@ class Archive:
                 # that a currently unavailable inspector cannot reproduce.
                 # Older index entries did not distinguish unknown HDR from SDR.
                 updated = dict(info) if info.get("inspection_environment") else {
-                    k: v for k, v in info.items() if k == "source"
+                    k: v for k, v in info.items() if k in ("source", "fallback_selection")
                 }
                 updated.update({k: v for k, v in current.items() if v is not None})
                 if updated != info or not stored:
@@ -357,6 +358,15 @@ class Archive:
                     )
                 info = updated
             matches.append((file, info))
+        eligible = [pair for pair in matches if not self.filtered(pair[1])]
+        offered_filtered = bool(
+            row and eligible and any(
+                self.filtered(info) and info.get("source") == signature(row)
+                for _, info in matches
+            )
+        )
+        if eligible:
+            matches = eligible
         if row and row.get("requires_audio"):
             complete = [pair for pair in matches if pair[1].get("audio")]
             if complete:
@@ -384,17 +394,47 @@ class Archive:
         if row and best[0]:
             # A previously attempted representation can be incomparable with
             # the canonical file. Reuse it instead of repeatedly downloading it.
-            exact = [pair for pair in matches if pair[1].get("source") == signature(row)]
+            exact = [
+                pair for pair in matches
+                if (
+                    pair[1].get("source") == signature(row)
+                    or matches_attempt(row, pair[1], self.quick)
+                )
+                and (pair[1].get("audio") or not best[1].get("audio"))
+            ]
             if exact:
                 match = max(exact, key=lambda pair: belongs(pair[0], preferred))
                 if compare_quality(best[1], match[1]) != 1:
-                    return match
-        return best
+                    best = match
+        return (*best, offered_filtered)
 
     def filtered(self, info):
         return not info.get("video") and (
             info["width"] < self.minimum[0] or info["height"] < self.minimum[1]
         )
+
+    def reuse(self, existing, base, previous, folder):
+        dest = existing if belongs(existing, base) else destination(
+            base, existing.suffix, existing, previous, self.c.stop
+        )
+        if dest != existing and (not dest.exists() or not dest.samefile(existing)):
+            # A higher quality copy may have superseded this album's link.
+            with NamedTemporaryFile(dir=folder, delete=False) as copy:
+                tmp = Path(copy.name)
+            tmp.unlink()
+            try:
+                try:
+                    os.link(existing, tmp)
+                except OSError:
+                    with tmp.open("xb") as target, existing.open("rb") as source:
+                        while block := source.read(1024 * 1024):
+                            check(self.c.stop)
+                            target.write(block)
+                check(self.c.stop)
+                os.replace(tmp, dest)
+            finally:
+                tmp.unlink(missing_ok=True)
+        return dest
 
     def store(self, folder, category, key, name, post, item, index):
         pid, mid = pk(post), pk(item)
@@ -409,32 +449,13 @@ class Archive:
         if os.name == "nt" and len(str(base)) > 245:
             raise Error("Select a shorter Instagram output path.")
         row, _ = choose(item)
-        existing, previous = self.existing(identity, base, row)
-        if existing and not needs_upgrade(row, previous):
+        existing, previous, offered_filtered = self.existing(identity, base, row)
+        if existing and (offered_filtered or not needs_upgrade(row, previous, self.quick)):
             if self.filtered(previous):
                 self.skipped += 1
                 return
             verified = previous
-            dest = existing if belongs(existing, base) else destination(
-                base, existing.suffix, existing, previous, self.c.stop
-            )
-            if dest != existing and (not dest.exists() or not dest.samefile(existing)):
-                # A higher quality copy may have superseded this album's link.
-                with NamedTemporaryFile(dir=folder, delete=False) as copy:
-                    tmp = Path(copy.name)
-                tmp.unlink()
-                try:
-                    try:
-                        os.link(existing, tmp)
-                    except OSError:
-                        with tmp.open("xb") as target, existing.open("rb") as source:
-                            while block := source.read(1024 * 1024):
-                                check(self.c.stop)
-                                target.write(block)
-                    check(self.c.stop)
-                    os.replace(tmp, dest)
-                finally:
-                    tmp.unlink(missing_ok=True)
+            dest = self.reuse(existing, base, previous, folder)
             self.reused += 1
         else:
             verified = {}
@@ -445,7 +466,7 @@ class Archive:
                     base,
                     self.minimum,
                     verified=verified,
-                    previous=previous,
+                    previous=previous if previous and not self.filtered(previous) else None,
                 )
             except Expired:
                 self.c.log("Refreshing expired media URL.")
@@ -477,12 +498,17 @@ class Archive:
                     base,
                     self.minimum,
                     verified=verified,
-                    previous=previous,
+                    previous=previous if previous and not self.filtered(previous) else None,
                 )
             if not dest:
-                self.skipped += 1
-                return
-            self.saved += 1
+                if not existing or self.filtered(previous):
+                    self.skipped += 1
+                    return
+                verified = previous
+                dest = self.reuse(existing, base, previous, folder)
+                self.reused += 1
+            else:
+                self.saved += 1
         self.db.execute(
             "insert or replace into files values(?,?,?)",
             (identity, str(dest.relative_to(self.root)), dest.stat().st_size),
@@ -560,7 +586,7 @@ class Archive:
                 members = json.loads(cached[0])
                 for i, mid in enumerate(members, 1):
                     base = folder / f"{pid}_{i:02}_{mid}"
-                    file, info = self.existing("media:" + mid, base, local_only=True)
+                    file, info, _ = self.existing("media:" + mid, base, local_only=True)
                     if (
                         not file
                         or self.filtered(info)
