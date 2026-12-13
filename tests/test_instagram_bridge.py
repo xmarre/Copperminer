@@ -1,0 +1,246 @@
+"""Regression coverage for the explicitly paired Chrome metadata bridge."""
+import json
+import os
+import re
+import tempfile
+import threading
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import requests
+
+import instagram_api as api
+import instagram_bridge as bridge
+
+ORIGIN = "chrome-extension://" + "a" * 32
+OTHER = "chrome-extension://" + "b" * 32
+
+
+class Protocol(unittest.TestCase):
+    def setUp(self):
+        self.b = bridge.Bridge()
+        self.addCleanup(self.b.close)
+        self.base = f"http://127.0.0.1:{self.b.port}"
+        self.token = self.b.pair_token
+
+    def send(self, path, body=None, token=None, origin=ORIGIN, **headers):
+        return requests.post(
+            self.base + path, json={} if body is None else body,
+            headers={"Origin": origin, "Authorization": "Bearer " + (token or self.token), **headers},
+            timeout=18,
+        )
+
+    def pair(self):
+        pair = self.send("/pair")
+        self.assertEqual(pair.status_code, 200)
+        self.token = pair.json()["token"]
+
+    def test_pairing_origin_token_and_replay(self):
+        self.assertEqual(self.send("/pair", origin="https://www.instagram.com").status_code, 403)
+        self.assertEqual(self.send("/pair", token="wrong").status_code, 403)
+        self.assertEqual(self.send("/pair", Host="example.test").status_code, 403)
+        old = self.token
+        self.pair()
+        self.assertNotEqual(self.token, old)
+        self.assertEqual(self.send("/pair", token=old).status_code, 403)
+        self.assertEqual(self.send("/poll", token=old).status_code, 403)
+        self.assertEqual(self.send("/disconnect", origin=OTHER).status_code, 403)
+        self.assertEqual(self.send("/disconnect").status_code, 200)
+        self.assertEqual(self.send("/poll").status_code, 403)
+
+    def test_metadata_roundtrip_and_stale_response(self):
+        self.pair()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(self.b.request, "feed/user/57/", False,
+                                 {"count": 30, "max_id": None}, None, "9")
+            cmd = self.send("/poll").json()["request"]
+            self.assertEqual(cmd["params"], {"count": "30"})
+            self.assertEqual(cmd["viewer"], "9")
+            self.assertEqual(self.send("/result", {"id": "stale"}).status_code, 409)
+            body = dict(id=cmd["id"], status=429, retry_after="45", json=True, data=[])
+            self.assertEqual(self.send("/result", body).status_code, 200)
+            self.assertEqual(result.result(timeout=3), (429, "45", [], True))
+            self.assertEqual(self.send("/result", body).status_code, 409)
+
+    def test_cancel_retires_connection(self):
+        self.pair()
+        stop = threading.Event()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(self.b.request, "accounts/current_user/", False, {}, stop)
+            cmd = self.send("/poll").json()["request"]
+            stop.set()
+            with self.assertRaises(bridge.PacingCancelled):
+                result.result(timeout=3)
+            self.assertEqual(self.send("/result", {"id": cmd["id"]}).status_code, 403)
+
+    def test_allowlist(self):
+        for path, post in [
+            ("accounts/logout/", True), ("friendships/create/12/", True),
+            ("https://other.test/", False), ("../accounts/current_user/", False),
+            ("clips/user/", False), ("feed/reels_media/", True),
+        ]:
+            with self.subTest(path=path, post=post):
+                self.assertFalse(bridge.allowed(path, post))
+                with self.assertRaises(bridge.BridgeError):
+                    self.b.request(path, post, {}, None)
+        self.assertTrue(bridge.allowed("clips/user/", True))
+        self.assertTrue(bridge.allowed("feed/reels_media/", False))
+
+    def test_pair_expiry_and_stop(self):
+        self.b.pair_deadline = time.monotonic() - 1
+        self.assertEqual(self.send("/pair").status_code, 403)
+        with self.assertRaises(bridge.BridgeError):
+            self.b.pair(lambda _: None, None)
+        stop = threading.Event()
+        stop.set()
+        with self.assertRaises(bridge.PacingCancelled):
+            self.b.pair(lambda _: None, stop)
+
+
+class Client(unittest.TestCase):
+    def setUp(self):
+        self.transport = Mock()
+        self.transport.request.return_value = (200, "", {"user": {"pk": "9"}}, True)
+        self.pacer = Mock()
+        p = patch.object(api, "PACER", self.pacer)
+        p.start()
+        self.addCleanup(p.stop)
+        with patch.object(bridge, "connect", return_value=self.transport), patch.object(api, "cookies") as cookies:
+            self.c = api.Client(bridge.SOURCE, lambda _: None, None)
+            cookies.assert_not_called()
+        self.addCleanup(self.c.close)
+
+    def test_account_and_metadata_routing(self):
+        self.c.validate()
+        self.assertEqual(self.c.viewer, "9")
+        self.assertFalse(self.c.web.cookies)
+        self.assertFalse(self.c.files.cookies)
+        self.transport.request.return_value = (200, "", {"data": {"user": {"pk": "57", "username": "example"}}}, True)
+        self.assertEqual(self.c.profile("example")["pk"], "57")
+        self.transport.request.assert_called_with(
+            "users/web_profile_info/", False, {"username": "example"}, None, "9"
+        )
+        self.assertEqual(self.pacer.wait.call_count, 2)
+        with self.assertRaises(api.Error):
+            self.c.share(api.WEB + "share/p/ABC/")
+        with self.assertRaises(api.Error):
+            with self.c.request(api.WEB):
+                pass
+
+    def test_rate_limit_and_non_json(self):
+        for response, expected in [
+            ((429, "45", [], True), "rate limit"),
+            ((200, "", None, False), "web page"),
+            ((401, "", {}, True), "sign-in"),
+        ]:
+            self.transport.request.return_value = response
+            with self.assertRaisesRegex(api.Intervention, expected):
+                self.c.api("feed/reels_media/", reel_ids="57")
+        self.pacer.record_response.assert_called()
+
+
+@unittest.skipUnless(os.environ.get("COPPERMINER_TEST_BROWSER") == "1",
+                     "requires the Playwright Chromium test installation")
+class BrowserIntegration(unittest.TestCase):
+    def test_real_extension_on_synthetic_instagram_tab(self):
+        # The extension runs in a real Chromium document. Every Instagram
+        # response is synthetic; no credentials or real site traffic are used.
+        from playwright.sync_api import sync_playwright
+
+        bridge.disconnect()
+        self.addCleanup(bridge.disconnect)
+        extension = Path(__file__).resolve().parents[1] / "browser_extension"
+        manifest = json.loads((extension / "manifest.json").read_text(encoding="utf-8"))
+        self.assertNotIn("cookies", manifest["permissions"])
+        self.assertNotIn("externally_connectable", manifest)
+        logs = []
+        calls = []
+        with tempfile.TemporaryDirectory() as profile, sync_playwright() as pw:
+            context = pw.chromium.launch_persistent_context(
+                profile, channel="chromium", headless=True,
+                args=[f"--disable-extensions-except={extension}",
+                      f"--load-extension={extension}"],
+            )
+            try:
+                def route(r):
+                    from urllib.parse import urlsplit
+                    path = urlsplit(r.request.url).path
+                    if path == "/":
+                        r.fulfill(status=200, content_type="text/html",
+                                  body="<html><title>Synthetic Instagram</title><body>Fixture</body></html>")
+                        return
+                    calls.append((path, r.request.method, r.request.all_headers()))
+                    if path == "/api/v1/accounts/current_user/":
+                        data = {"user": {"pk": "9"}}
+                    elif path == "/api/v1/users/web_profile_info/":
+                        data = {"data": {"user": {"pk": "57", "username": "example"}}}
+                    elif path == "/api/v1/highlights/57/highlights_tray/":
+                        data = {"tray": [{"id": "highlight:11", "title": "Travel"}]}
+                    elif path == "/api/v1/feed/reels_media/":
+                        data = {"status": "ok", "reels_media": []}
+                    else:
+                        r.fulfill(status=404, content_type="application/json", body="{}")
+                        return
+                    r.fulfill(status=200, content_type="application/json", body=json.dumps(data))
+                context.route("https://www.instagram.com/**", route)
+                context.add_cookies([
+                    {"name": "sessionid", "value": "synthetic-only", "domain": ".instagram.com",
+                     "path": "/", "secure": True, "httpOnly": True},
+                    {"name": "ds_user_id", "value": "9", "domain": ".instagram.com", "path": "/", "secure": True},
+                ])
+                tab = context.new_page()
+                tab.goto(api.WEB)
+                worker = context.service_workers[0] if context.service_workers else context.wait_for_event("serviceworker")
+                extension_id = worker.url.split("/")[2]
+                helper = context.new_page()
+                helper.goto(f"chrome-extension://{extension_id}/connect.html")
+                helper.locator("#tab option").first.wait_for(state="attached")
+                import instagram_archive as archive
+                stop = threading.Event()
+                with ThreadPoolExecutor(max_workers=1) as pool, patch.object(api, "PACER", Mock()):
+                    future = pool.submit(archive.discover, api.WEB + "example/", logs.append, stop, bridge.SOURCE)
+                    try:
+                        deadline = time.monotonic() + 10
+                        code = None
+                        while time.monotonic() < deadline:
+                            code = next((s for s in logs if re.fullmatch(r"\d+:[A-Za-z0-9_-]{32}", s)), None)
+                            if code:
+                                break
+                            helper.wait_for_timeout(50)
+                        self.assertIsNotNone(code, logs)
+                        helper.locator("#code").fill(code)
+                        helper.locator("#connect").click()
+                        helper.wait_for_function("document.getElementById('status').textContent.startsWith('Connected')")
+                        deadline = time.monotonic() + 15
+                        while not future.done() and time.monotonic() < deadline:
+                            helper.wait_for_timeout(50)
+                        tree = future.result(timeout=1)
+                        self.assertEqual(tree["name"], "@example")
+                        self.assertIn("ig:Stories:", tree["_instagram"]["albums"])
+                        # New client uses the same browser connection without
+                        # sending a new pairing code or exporting cookies.
+                        def stories():
+                            with archive.job(bridge.SOURCE, logs.append, stop, False) as c:
+                                return c.stories("57"), bool(c.web.cookies)
+                        future = pool.submit(stories)
+                        deadline = time.monotonic() + 15
+                        while not future.done() and time.monotonic() < deadline:
+                            helper.wait_for_timeout(50)
+                        self.assertEqual(future.result(timeout=1), ([], False))
+                        self.assertEqual(sum(bool(re.fullmatch(r"\d+:[A-Za-z0-9_-]{32}", s)) for s in logs), 1)
+                        self.assertTrue(calls)
+                        self.assertTrue(all("sessionid=synthetic-only" in h.get("cookie", "") for _, _, h in calls))
+                        self.assertNotIn("synthetic-only", "\n".join(logs))
+                        helper.locator("#disconnect").click()
+                    finally:
+                        stop.set()
+                        bridge.disconnect()
+            finally:
+                context.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
