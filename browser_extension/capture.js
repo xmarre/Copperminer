@@ -577,7 +577,7 @@ class BrowserCapture {
     } else if (this.state !== "recording") {
       return;
     } else if (method === "Network.requestWillBeSent") {
-      if (p.frameId === this.frame && ["XHR", "Fetch"].includes(p.type) &&
+      if (p.frameId === this.frame && (!p.type || ["XHR", "Fetch"].includes(p.type)) &&
           captureMetadataURL(p.request?.url)) {
         if (this.inflight.size >= 256) { void this.fail("limit"); return; }
         this.inflight.set(p.requestId, {loader: p.loaderId});

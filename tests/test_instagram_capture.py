@@ -18,7 +18,8 @@ from PIL import Image
 import instagram_api as api
 import instagram_archive as archive
 import instagram_bridge as bridge
-from instagram_capture import discover_capture
+from instagram_capture import discover_capture, refresh_captured
+from instagram_capture_index import CaptureIndex, merge_media
 
 ROOT = api.WEB + "example/"
 USER = {"pk": "57", "username": "example"}
@@ -67,6 +68,48 @@ class CapturePlan(unittest.TestCase):
                 with self.assertRaises(api.Error):
                     url = api.WEB + "p/" + value + "/" if kind == "Post" else ROOT
                     discover_capture(self.c, url, kind, value, detail)
+
+    def test_index_exceeds_former_snapshot_limits_and_preserves_richer_variants(self):
+        index = CaptureIndex()
+        self.addCleanup(index.close)
+        for start in range(1, 5201, 200):
+            records = []
+            for number in range(start, min(start + 200, 5201)):
+                item = photo(number)
+                item["caption"] = {"text": "x" * 2048}
+                records.append({"category": "Posts", "key": "", "item": item})
+            self.assertEqual(index.add(records), len(records))
+        self.assertEqual(index.counts(), {"Posts:": 5200})
+        self.assertGreater(index.path.stat().st_size, 8 * 1024 * 1024)
+        self.assertEqual(sum(len(batch) for batch in index.batches("Posts:")), 5200)
+        first = photo(1)
+        first["image_versions2"]["candidates"][0].update(
+            width=256, height=128, has_gain_map=True, codec="hevc")
+        index.add([{"category": "Posts", "key": "", "item": first}])
+        index.add([{"category": "Posts", "key": "", "item": photo(1)}])
+        row = next(index.batches("Posts:"))[0]["image_versions2"]["candidates"][0]
+        self.assertEqual((row["width"], row["height"]), (256, 128))
+        self.assertTrue(row["has_gain_map"])
+        self.assertEqual(row["codec"], "hevc")
+        self.assertEqual(index.counts()["Posts:"], 5200)
+
+    def test_targeted_refresh_rejects_mismatched_identity(self):
+        post = photo(11)
+        self.c.capture.return_value = snapshot([
+            {"category": "Posts", "key": "", "item": photo(12)}])
+        with self.assertRaises(api.Unavailable):
+            refresh_captured(self.c, {"automatic": True}, "Posts", "", post)
+        self.c.capture.assert_called_once_with("Post", "B11", "")
+
+    def test_avatar_only_profile(self):
+        user = dict(USER, hd_profile_pic_versions=[{
+            "url": CDN + "avatar.jpg", "width": 640, "height": 640}])
+        self.c.capture.return_value = dict(snapshot([]), user=user)
+        plan = discover_capture(self.c, ROOT, "Profile", "example", "")["_instagram"]
+        self.assertEqual(list(plan["captured"]), ["Profile Pictures:"])
+        self.assertEqual(plan["captured"]["Profile Pictures:"][0]["image_versions2"]["candidates"],
+                         user["hd_profile_pic_versions"])
+        plan["captured"].close()
 
     def test_capture_client_does_not_issue_metadata_requests(self):
         with patch.object(bridge, "connect", return_value=Mock()):
@@ -238,23 +281,42 @@ class BrowserCaptureIntegration(unittest.TestCase):
         tagged["usertags"] = {"in": [{"user": USER}]}
         story = photo(511)
         highlight = photo(611)
+        carousel = {"pk": "333", "code": "B333", "user": USER, "media_type": 8,
+                    "carousel_media_count": 2, "carousel_media": [photo(334)]}
+        complete_carousel = dict(carousel, carousel_media=[photo(334), photo(335)])
+        detailed = photo(111)
+        detailed["image_versions2"]["candidates"] = [
+            {"url": CDN + "111-hi.jpg", "width": 128, "height": 128}]
+        fresh_story = photo(511)
+        fresh_story["image_versions2"]["candidates"][0]["url"] = CDN + "511-fresh.jpg"
+        interrupt_user = {"pk": "59", "username": "interrupt"}
         feed = {
             "initial": {"data": {"xdt_api__v1__feed__user_timeline_graphql_connection": {
-                "edges": [{"node": photo(111)}, {"node": photo(999, OTHER)}],
+                "edges": [{"node": photo(111)}, {"node": carousel}, {"node": photo(999, OTHER)}],
                 "page_info": {"has_next_page": True, "end_cursor": "next"}}}},
             "next": {"data": {"xdt_api__v1__feed__user_timeline_graphql_connection": {
                 "edges": [{"node": photo(211)}], "page_info": {"has_next_page": False}}}},
             "reels": {"data": {"clips": {"edges": [{"node": {"media": reel}}]}}},
             "tagged": {"data": {"tagged": {"edges": [{"node": tagged}]}}},
             "story": {"data": {"xdt_api__v1__feed__reels_media__connection": {
-                "edges": [{"node": {"id": "57", "user": USER, "items": [story]}}]}}},
+                "edges": [{"node": {"id": "57", "user": USER, "items": [story]}},
+                           {"node": {"id": "highlight:72", "user": USER, "items": [highlight]}}]}}},
             "highlight": {"data": {"xdt_api__v1__feed__reels_media__connection": {
                 "edges": [{"node": {"id": "highlight:72", "user": USER, "items": [highlight]}}]}}},
             "other": {"data": {"timeline": {"edges": [{"node": photo(711, OTHER)}]}}},
+            "detail111": {"data": {"xig_polaris_media": detailed}},
+            "detail211": {"data": {"xig_polaris_media": photo(211)}},
+            "detail333": {"data": {"xig_polaris_media": complete_carousel}},
+            "story_fresh": {"data": {"reels": {"id": "57", "user": USER, "items": [fresh_story]}}},
+            "interrupt": {"data": {"timeline": {"edges": [{"node": photo(811, interrupt_user)}]}}},
+            "restricted": {"status": "fail", "message": "feedback_required"},
         }
         paths = {"/example/": "initial", "/example/reels/": "reels",
                  "/example/tagged/": "tagged", "/stories/example/": "story",
-                 "/stories/highlights/72/": "highlight", "/unrelated/": "other"}
+                 "/stories/highlights/72/": "highlight", "/unrelated/": "other",
+                 "/p/B111/": "detail111", "/p/B211/": "detail211", "/p/B333/": "detail333",
+                 "/stories/example/511/": "story_fresh", "/interrupt/": "interrupt",
+                 "/restricted/": "restricted"}
 
         with tempfile.TemporaryDirectory() as profile, sync_playwright() as pw:
             context = pw.chromium.launch_persistent_context(
@@ -269,8 +331,18 @@ class BrowserCaptureIntegration(unittest.TestCase):
                     if path == "/api/graphql":
                         name = r.request.post_data
                         requests_seen.append(name)
+                        if name == "next":
+                            # Longer than the old idle threshold and the old
+                            # stable-bottom decision window.
+                            time.sleep(10)
                         r.fulfill(status=200, content_type="application/json",
                                   body=json.dumps(feed[name]))
+                        return
+                    if path == "/stories/highlights/73/":
+                        navigation.append(path)
+                        r.fulfill(status=404, content_type="text/html",
+                                  body="<main>Unavailable</main><script type='application/json'>"
+                                       + json.dumps(bootstrap) + "</script>")
                         return
                     if path not in paths and path != "/":
                         r.fulfill(status=404, content_type="text/html", body="Not found")
@@ -284,9 +356,12 @@ class BrowserCaptureIntegration(unittest.TestCase):
                             "<script>const req=n=>fetch('/api/graphql',{method:'POST',body:n});"
                             "req(" + json.dumps(name) + ");"
                         )
+                        if name == "interrupt":
+                            content += '<div style="height:16000px"></div>'
                         if name == "initial":
                             content += ('<a href="/stories/example/">Story</a>'
                                         '<a href="/stories/highlights/72/">Highlight</a>'
+                                        '<a href="/stories/highlights/73/">Unavailable highlight</a>'
                                         '<div style="height:1600px"></div>')
                             script += (
                                 "let sent=false;addEventListener('scroll',()=>{"
@@ -313,8 +388,15 @@ class BrowserCaptureIntegration(unittest.TestCase):
                 helper.bring_to_front()
                 helper.locator("#tab option").first.wait_for(state="attached")
                 helper.locator("#tab").select_option(index=0)
+                self.assertEqual(helper.evaluate("""() => {
+                    const parts = captureParse('--boundary\\r\\nContent-Type: application/json\\r\\n\\r\\n{"data":{"a":1}}\\r\\n--boundary\\r\\nContent-Type: application/json\\r\\n\\r\\n{"errors":[{"extensions":{"code":"feedback_required"}}]}\\r\\n--boundary--');
+                    return [parts.length, captureRestriction(parts[1]),
+                        captureMetadataURL('https://i.instagram.com/graphql_www'),
+                        captureMetadataURL('https://evil.example/graphql'),
+                        capturePagination({data:{polaris_ordered_timeline_connection:{page_info:{has_next_page:true}}}}, {category:'Posts'})];
+                }"""), [2, True, True, False, True])
 
-                def wait_for(predicate, seconds=100):
+                def wait_for(predicate, seconds=150):
                     deadline = time.monotonic() + seconds
                     while time.monotonic() < deadline:
                         if predicate():
@@ -339,17 +421,58 @@ class BrowserCaptureIntegration(unittest.TestCase):
                         self.assertEqual(first["user"]["pk"], "57")
                         self.assertEqual(
                             {k: {v["pk"] for v in rows} for k, rows in first["captured"].items()},
-                            {"Posts:": {"111", "211"}, "Reels:": {"311"},
+                            {"Posts:": {"111", "211", "333"}, "Reels:": {"311"},
                              "Tagged:": {"411"}, "Stories:": {"511"},
                              "Highlights:72": {"611"}},
                         )
                         self.assertTrue(first["incomplete"])
                         self.assertEqual(navigation, ["/", "/example/", "/example/reels/",
                                                       "/example/tagged/", "/stories/example/",
-                                                      "/stories/highlights/72/"])
+                                                      "/stories/highlights/72/", "/stories/highlights/73/"])
+                        self.assertTrue(any("Highlights:73: unavailable" in s for s in logs))
+                        self.assertTrue(next(x for x in first["captured"]["Posts:"] if x["pk"] == "333")["_capture_incomplete"])
                         self.assertCountEqual(requests_seen, ["initial", "next", "reels", "tagged",
                                                                "story", "highlight"])
                         self.assertEqual(worker.evaluate("leases.size"), 0)
+
+                        # A selected story expires after discovery. Refresh
+                        # only that story, and enrich captured grid posts by
+                        # normal detail navigation before transfer.
+                        transfers = []
+                        def cdn_request(session, method, url, **kwargs):
+                            self.assertFalse(session.cookies)
+                            transfers.append(url)
+                            response = requests.Response()
+                            if url == CDN + "511.jpg":
+                                response.status_code = 404
+                                response._content = b""
+                                response._content_consumed = True
+                                return response
+                            side = 128 if url == CDN + "111-hi.jpg" else 64
+                            image = io.BytesIO()
+                            Image.new("RGB", (side, side)).save(image, format="JPEG")
+                            response.status_code = 200
+                            response._content = image.getvalue()
+                            response._content_consumed = True
+                            response.headers["Content-Length"] = str(len(response._content))
+                            return response
+                        with tempfile.TemporaryDirectory() as output, patch.object(
+                            api.PacedSession, "request", autospec=True, side_effect=cdn_request
+                        ):
+                            selected = [("Stories", "ig:Stories:", []), ("Posts", "ig:Posts:", [])]
+                            future = pool.submit(archive.download, ROOT, selected, output, logs.append,
+                                                 first, bridge.CAPTURE_SOURCE)
+                            wait_for(future.done)
+                            future.result()
+                            self.assertEqual(len(list(Path(output).rglob("*.jpg"))), 5)
+                            self.assertIn(CDN + "111-hi.jpg", transfers)
+                            self.assertNotIn(CDN + "111.jpg", transfers)
+                            self.assertIn(CDN + "511-fresh.jpg", transfers)
+                            self.assertIn(CDN + "334.jpg", transfers)
+                            self.assertIn(CDN + "335.jpg", transfers)
+                            self.assertIn("/stories/example/511/", navigation)
+                            self.assertIn("/p/B333/", navigation)
+                            self.assertTrue(next(x for x in first["captured"]["Posts:"] if x["pk"] == "333")["_capture_detail"])
 
                         future = pool.submit(archive.discover, api.WEB + "unrelated/posts/",
                                              logs.append, stop, bridge.CAPTURE_SOURCE)
@@ -363,6 +486,53 @@ class BrowserCaptureIntegration(unittest.TestCase):
                         self.assertEqual(sum(bool(re.fullmatch(r"\d+:[A-Za-z0-9_-]{32}", s))
                                              for s in logs), 1)
                         self.assertEqual(worker.evaluate("leases.size"), 0)
+                        # Stop a live scan after records arrived; the
+                        # connection and already verified entries survive.
+                        future = pool.submit(archive.discover, api.WEB + "interrupt/posts/",
+                                             logs.append, stop, bridge.CAPTURE_SOURCE)
+                        wait_for(lambda: "interrupt" in requests_seen and
+                                 "Captured entries: 1" in helper.locator("#captureStatus").inner_text())
+                        stop.set()
+                        wait_for(future.done)
+                        interrupted = future.result()["_instagram"]
+                        self.assertEqual([x["pk"] for x in interrupted["captured"]["Posts:"]], ["811"])
+                        self.assertEqual(worker.evaluate("leases.size"), 0)
+                        stop.clear()
+                        future = pool.submit(archive.discover, api.WEB + "restricted/",
+                                             logs.append, stop, bridge.CAPTURE_SOURCE)
+                        wait_for(future.done)
+                        with self.assertRaisesRegex(api.Intervention, "rejected"):
+                            future.result()
+                        self.assertNotIn("/restricted/reels/", navigation)
+                        self.assertEqual(worker.evaluate("leases.size"), 0)
+                        self.assertEqual(sum(bool(re.fullmatch(r"\d+:[A-Za-z0-9_-]{32}", s))
+                                             for s in logs), 1)
+                        # Deterministic disconnect/preparation interleaving.
+                        self.assertTrue(helper.evaluate("""async () => {
+                            const previous = connection;
+                            const original = currentCaptureIdentity;
+                            const c = {automatic:true, viewer:'9'};
+                            let entered, resume;
+                            const waiting = new Promise(resolve => entered = resolve);
+                            currentCaptureIdentity = () => new Promise(resolve => {
+                                resume = resolve; entered();
+                            });
+                            connection = c;
+                            try {
+                                const task = captureCommand(c, {path:'capture/prepare', viewer:'9',
+                                    params:{job:'a'.repeat(32),kind:'Profile',value:'example',detail:''}});
+                                await waiting;
+                                c.closed = true; connection = null;
+                                resume({viewer:'9', documentId:'fixture'});
+                                const result = await task;
+                                return result.error === 'tab' && !c.capture;
+                            } finally {
+                                currentCaptureIdentity = original; connection = previous;
+                            }
+                        }"""))
+                        first["captured"].close()
+                        second["captured"].close()
+                        interrupted["captured"].close()
                     finally:
                         stop.set()
                         bridge.disconnect()

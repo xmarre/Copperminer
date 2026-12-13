@@ -652,7 +652,7 @@ class Client:
                     self.stop.wait(0.7)
                 else:
                     time.sleep(0.7)
-            raise Intervention("Browser capture timed out. Start a new discovery.")
+            raise PacingCancelled("Browser capture stopped after a period without progress.")
         except PacingCancelled:
             try:
                 status, _, data, is_json = self.bridge.request(
