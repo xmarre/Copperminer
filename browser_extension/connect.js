@@ -33,7 +33,7 @@ async function local(c, path, body) {
 // Runs only in the explicitly selected Instagram document, in an isolated
 // extension world. No cookie values are returned to the extension or app.
 async function metadata(command) {
-  const getPath = /^(?:accounts\/current_user\/|users\/web_profile_info\/|web\/search\/topsearch\/|users\/[0-9]+\/info\/|media\/[0-9]+\/info\/|feed\/user\/[0-9]+\/|usertags\/[0-9]+\/feed\/|highlights\/[0-9]+\/highlights_tray\/|feed\/reels_media\/)$/;
+  const getPath = /^(?:users\/web_profile_info\/|web\/search\/topsearch\/|users\/[0-9]+\/info\/|media\/[0-9]+\/info\/|feed\/user\/[0-9]+\/|usertags\/[0-9]+\/feed\/|highlights\/[0-9]+\/highlights_tray\/|feed\/reels_media\/)$/;
   if (location.origin !== "https://www.instagram.com" ||
       /\/(?:accounts\/login|challenge|checkpoint|two_factor)(?:\/|$)/.test(location.pathname) ||
       !(command.post ? command.path === "clips/user/" :
@@ -55,13 +55,19 @@ async function metadata(command) {
       return {error: "identity"};
     }
     const ids = new Set();
-    function add(value) {
+    let conflict = false;
+    function idValue(value) {
       // Numeric JSON values outside the safe integer range cannot be
       // compared exactly with the cookie.
       if (typeof value === "number" && !Number.isSafeInteger(value)) return;
       if (typeof value !== "string" && typeof value !== "number") return;
       const id = String(value);
-      if (/^[1-9][0-9]{0,29}$/.test(id)) ids.add(id);
+      if (/^[1-9][0-9]{0,29}$/.test(id)) return id;
+    }
+    function add(value) {
+      const id = idValue(value);
+      if (id) ids.add(id);
+      else if (value !== undefined && value !== null) conflict = true;
     }
     function inspect(root) {
       const stack = [root];
@@ -71,8 +77,10 @@ async function metadata(command) {
         if (Array.isArray(node)) {
           if (node[0] === "PolarisViewer" && node[2] &&
               typeof node[2] === "object") {
-            add(node[2].id);
-            add(node[2].data?.id);
+            const outer = idValue(node[2].id);
+            const inner = idValue(node[2].data?.id);
+            if (!outer || !inner || outer !== inner) conflict = true;
+            else ids.add(outer);
           }
           if (node[0] === "XIGSharedData" && node[2] &&
               typeof node[2] === "object") {
@@ -93,7 +101,7 @@ async function metadata(command) {
           !(text.includes('"PolarisViewer"') || text.includes('"XIGSharedData"'))) continue;
       try { inspect(JSON.parse(text)); } catch {}
     }
-    if (ids.size !== 1 || !ids.has(current)) return {error: "identity"};
+    if (conflict || ids.size !== 1 || !ids.has(current)) return {error: "identity"};
     return {status: 200, json: true, data: {source: "document", viewer: current}, retry_after: ""};
   }
   // The identity probe pins the account as well as the browser document.
@@ -121,6 +129,7 @@ async function metadata(command) {
     }
     const retry_after = response.headers.get("Retry-After") || "";
     const text = await response.text();
+    if (cookie("ds_user_id") !== command.viewer) return {error: "account"};
     if (text.length > 12 * 1024 * 1024) return {error: "size"};
     try {
       return {status: response.status, json: true, data: JSON.parse(text), retry_after};
@@ -196,7 +205,7 @@ $("form").addEventListener("submit", async event => {
   $("code").value = "";
   const c = {base: "http://127.0.0.1:" + Number(match[1]), token: match[2], tab};
   try {
-    const paired = await local(c, "/pair", {});
+    const paired = await local(c, "/pair", {protocol: 2});
     c.token = paired.token;
     if (typeof c.token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(c.token)) throw new Error();
     connection = c;
@@ -205,7 +214,7 @@ $("form").addEventListener("submit", async event => {
     void pump(c);
   } catch {
     controls();
-    status("Connection failed. Check Copperminer and use its current connection code.");
+    status("Connection failed. Reload the Copperminer extension in chrome://extensions after updating, then use a new connection code.");
   }
 });
 $("disconnect").addEventListener("click", async () => {

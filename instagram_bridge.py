@@ -17,11 +17,12 @@ from request_pacing import PacingCancelled
 MAX_BODY = 24 * 1024 * 1024
 PAIR_TIMEOUT = 300
 REQUEST_TIMEOUT = 40
+PROTOCOL = 2
 SOURCE = "existing chrome session"
 ORIGIN = re.compile(r"chrome-extension://[a-p]{32}\Z")
 # These are read-only metadata operations, including the POST-based clips feed.
 GET_PATH = re.compile(
-    r"(?:accounts/current_user/|users/web_profile_info/|web/search/topsearch/|"
+    r"(?:users/web_profile_info/|web/search/topsearch/|"
     r"users/[0-9]+/info/|media/[0-9]+/info/|feed/user/[0-9]+/|"
     r"usertags/[0-9]+/feed/|highlights/[0-9]+/highlights_tray/|feed/reels_media/)\Z"
 )
@@ -47,6 +48,7 @@ class Bridge:
         self.condition = threading.Condition()
         self.pair_token = secrets.token_urlsafe(24)
         self.pair_deadline = time.monotonic() + PAIR_TIMEOUT
+        self.pair_error = False
         self.session = None
         self.origin = None
         self.pending = None
@@ -75,6 +77,11 @@ class Bridge:
                 if (self.session or time.monotonic() > self.pair_deadline
                         or not self.pair_token or not hmac.compare_digest(token, self.pair_token)):
                     return 403, {}
+                if type(body.get("protocol")) is not int or body["protocol"] != PROTOCOL:
+                    self.pair_error = True
+                    self.pair_token = None
+                    self.condition.notify_all()
+                    return 409, {}
                 self.session = secrets.token_urlsafe(32)
                 self.origin = origin
                 self.pair_token = None
@@ -119,6 +126,8 @@ class Bridge:
         with self.condition:
             if self.session:
                 return
+            if self.pair_error:
+                raise BridgeError("Reload the unpacked Copperminer extension in chrome://extensions; the browser protocol has changed.")
             if not self.pair_token:
                 raise BridgeError("Browser connection ended. Discover again.")
             log("In regular Chrome, open the Copperminer extension and enter this connection code:")
@@ -126,6 +135,8 @@ class Bridge:
             log("Keep the selected Instagram tab and the extension connection tab open.")
             while not self.session:
                 check(stop)
+                if self.pair_error:
+                    raise BridgeError("Reload the unpacked Copperminer extension in chrome://extensions; the browser protocol has changed.")
                 if self.closed or time.monotonic() >= self.pair_deadline:
                     raise BridgeError("Browser connection expired. Start discovery again.")
                 self.condition.wait(0.2)

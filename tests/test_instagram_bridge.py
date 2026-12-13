@@ -34,7 +34,7 @@ class Protocol(unittest.TestCase):
         )
 
     def pair(self):
-        pair = self.send("/pair")
+        pair = self.send("/pair", {"protocol": bridge.PROTOCOL})
         self.assertEqual(pair.status_code, 200)
         self.token = pair.json()["token"]
 
@@ -68,7 +68,7 @@ class Protocol(unittest.TestCase):
     def test_opaque_redirect_preserves_unknown_status(self):
         self.pair()
         with ThreadPoolExecutor(max_workers=1) as pool:
-            result = pool.submit(self.b.request, "accounts/current_user/", False, {}, None)
+            result = pool.submit(self.b.request, "document/identity", False, {}, None)
             cmd = self.send("/poll").json()["request"]
             self.assertEqual(self.send("/result", {
                 "id": cmd["id"], "status": 0, "redirect": True, "json": False
@@ -79,7 +79,7 @@ class Protocol(unittest.TestCase):
         self.pair()
         stop = threading.Event()
         with ThreadPoolExecutor(max_workers=1) as pool:
-            result = pool.submit(self.b.request, "accounts/current_user/", False, {}, stop)
+            result = pool.submit(self.b.request, "document/identity", False, {}, stop)
             cmd = self.send("/poll").json()["request"]
             stop.set()
             with self.assertRaises(bridge.PacingCancelled):
@@ -91,6 +91,7 @@ class Protocol(unittest.TestCase):
             ("accounts/logout/", True), ("friendships/create/12/", True),
             ("https://other.test/", False), ("../accounts/current_user/", False),
             ("clips/user/", False), ("feed/reels_media/", True),
+            ("accounts/current_user/", False), ("document/identity", True),
         ]:
             with self.subTest(path=path, post=post):
                 self.assertFalse(bridge.allowed(path, post))
@@ -98,6 +99,12 @@ class Protocol(unittest.TestCase):
                     self.b.request(path, post, {}, None)
         self.assertTrue(bridge.allowed("clips/user/", True))
         self.assertTrue(bridge.allowed("feed/reels_media/", False))
+
+    def test_stale_extension_rejected_before_connection(self):
+        self.assertEqual(self.send("/pair", {"protocol": 1}).status_code, 409)
+        self.assertIsNone(self.b.session)
+        with self.assertRaisesRegex(bridge.BridgeError, "Reload the unpacked"):
+            self.b.pair(lambda _: None, None)
 
     def test_pair_expiry_and_stop(self):
         self.b.pair_deadline = time.monotonic() - 1
