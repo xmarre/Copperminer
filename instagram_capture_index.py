@@ -20,8 +20,10 @@ def merge_candidates(old, new):
         for key in ("is_hdr", "is_hdr_video", "has_gain_map", "has_audio"):
             if before.get(key) is True or row.get(key) is True:
                 merged[key] = True
-        for key in ("width", "height"):
-            if (before.get(key) or 0) > (row.get(key) or 0):
+        old_area = (before.get("width") or 0) * (before.get("height") or 0)
+        new_area = (row.get("width") or 0) * (row.get("height") or 0)
+        if old_area > new_area:
+            for key in ("width", "height"):
                 merged[key] = before[key]
         rows[row["url"]] = merged
     return list(rows.values())
@@ -69,6 +71,7 @@ class CaptureIndex(Mapping):
         self.temp = TemporaryDirectory(prefix="copperminer-instagram-")
         self.path = Path(self.temp.name) / "capture.sqlite3"
         with closing(sqlite3.connect(self.path)) as db:
+            db.execute("pragma journal_mode=WAL")
             db.execute("create table media (handle text, pid text, payload text, "
                        "unique(handle, pid))")
             db.commit()
@@ -102,6 +105,16 @@ class CaptureIndex(Mapping):
                                (handle, pid, json.dumps(record, ensure_ascii=False)))
                     inserted += 1
         return inserted
+
+    def update_detail(self, handle, item):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            row = db.execute("select payload from media where handle=? and pid=?",
+                             (handle, pk(item))).fetchone()
+            if row:
+                record = json.loads(row[0])
+                record["item"] = merge_media(record["item"], item)
+                db.execute("update media set payload=? where handle=? and pid=?",
+                           (json.dumps(record, ensure_ascii=False), handle, pk(item)))
 
     def records(self):
         with closing(sqlite3.connect(self.path)) as db:

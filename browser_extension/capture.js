@@ -302,13 +302,17 @@ function captureRestriction(root) {
   for (const value of envelopes) {
     if (!value || typeof value !== "object") continue;
     const errors = Array.isArray(value.errors) ? value.errors : [];
-    const candidates = [value, ...errors];
+    const incremental = Array.isArray(value.incremental) ? value.incremental : [];
+    const candidates = [value, ...errors, ...incremental.flatMap(part =>
+      Array.isArray(part?.errors) ? part.errors : [])];
     for (const e of candidates) {
       if (!e || typeof e !== "object") continue;
       const fields = [e.message, e.error_type, e.code, e.extensions?.code,
         e.extensions?.error_type, e.extensions?.message];
       const message = fields.filter(x => typeof x === "string").join(" ").toLowerCase();
-      if (e.challenge || e.challenge_url || e.checkpoint_url || e.two_factor_required ||
+      if ([401, 403, 429, "401", "403", "429"].includes(e.code) ||
+          [401, 403, 429, "401", "403", "429"].includes(e.extensions?.code) ||
+          e.challenge || e.challenge_url || e.checkpoint_url || e.two_factor_required ||
           /login_required|login required|sign.in required|challenge_required|checkpoint|two.factor|consent_required|feedback_required|rate.limit|please wait|try again later|not authorized|access denied|private account|private profile|authentication_required|unauthenticated|forbidden/.test(message))
         return true;
     }
@@ -323,7 +327,7 @@ function capturePagination(root, route) {
   const data = root.data;
   if (!data || typeof data !== "object") return null;
   const patterns = {
-    Posts: /(?:feed__user_timeline|user_timeline|edge_owner_to_timeline_media|^timeline$)/i,
+    Posts: /(?:feed__user_timeline|user_timeline|polaris_ordered_timeline_connection|edge_owner_to_timeline_media|^timeline$)/i,
     Reels: /(?:clips.*(?:user|connection)|^clips$)/i,
     Tagged: /(?:usertags|tagged.*(?:media|connection)|^tagged$)/i,
   };
@@ -339,13 +343,50 @@ function capturePagination(root, route) {
 
 function captureParse(text) {
   if (typeof text !== "string" || text.length > CAPTURE_MAX_BODY) return [];
-  const clean = text.trim().replace(/^for\s*\(\s*;\s*;\s*\)\s*;\s*/, "");
+  const strip = value => value.trim().replace(/^for\s*\(\s*;\s*;\s*\)\s*;\s*/, "");
+  const clean = strip(text);
   try { return [JSON.parse(clean)]; } catch {}
   const roots = [];
-  for (const line of clean.split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    try { roots.push(JSON.parse(line)); } catch {}
+  function add(value) {
+    try { roots.push(JSON.parse(strip(value))); } catch {}
     if (roots.length > 1024) throw new Error("limit");
+  }
+  // Multipart GraphQL response bodies: parse only the JSON part payloads.
+  // Never export MIME headers or raw bodies.
+  const boundary = /^--([^\r\n]{1,200})\r?\n/.exec(clean)?.[1];
+  if (boundary) {
+    const marker = "--" + boundary;
+    let part = [], inside = false;
+    for (const line of clean.split(/\r?\n/)) {
+      if (line === marker || line === marker + "--") {
+        if (part.length) {
+          const blank = part.indexOf("");
+          if (blank >= 0) add(part.slice(blank + 1).join("\n"));
+        }
+        part = [];
+        inside = line === marker;
+      } else if (inside) part.push(line);
+    }
+    return roots;
+  }
+  // Batched or streamed JSON envelopes, including adjacent objects and
+  // newlines inside formatted JSON. Bound traversal by the response size.
+  let start = -1, depth = 0, quoted = false, escaped = false;
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (start < 0) {
+      if (ch === "{" || ch === "[") { start = i; depth = 1; }
+      continue;
+    }
+    if (quoted) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') quoted = false;
+    } else if (ch === '"') quoted = true;
+    else if (ch === "{" || ch === "[") depth++;
+    else if (ch === "}" || ch === "]") {
+      if (--depth === 0) { add(clean.slice(start, i + 1)); start = -1; }
+    }
   }
   return roots;
 }
@@ -392,6 +433,7 @@ class BrowserCapture {
   constructor(connection, request, identity, render) {
     this.c = connection;
     this.viewer = request.viewer;
+    this.job = request.params.job;
     this.automatic = connection.automatic === true;
     this.highlights = new Set();
     this.coverage = {};
@@ -585,7 +627,7 @@ class BrowserCapture {
       let identity = null;
       const deadline = Date.now() + 10000;
       do {
-        if (this.closed || !["recording", "finishing"].includes(this.state) ||
+        if (this.closed || this.c.closed || !["recording", "finishing"].includes(this.state) ||
             record.generation !== this.generation) return;
         identity = await this.verify();
         if (identity) break;
@@ -593,7 +635,7 @@ class BrowserCapture {
       } while (this.automatic && Date.now() < deadline);
       if (!identity || identity.route.category !== record.route.category ||
           identity.route.key !== record.route.key) return;
-      if (this.closed || !["recording", "finishing"].includes(this.state) ||
+      if (this.closed || this.c.closed || !["recording", "finishing"].includes(this.state) ||
           record.generation !== this.generation) return;
       if (typeof body.body !== "string" || body.body.length > CAPTURE_MAX_BODY) return;
       let text = body.body;
@@ -699,7 +741,7 @@ class BrowserCapture {
     });
     const result = results[0]?.result;
     const route = result && captureRoute(this, result.url);
-    if (this.closed || !["recording", "finishing"].includes(this.state) ||
+    if (this.closed || this.c.closed || !["recording", "finishing"].includes(this.state) ||
         results.length !== 1 || !route || results[0].documentId !== identity.documentId ||
         route.category !== identity.route.category || route.key !== identity.route.key) return null;
     const current = await this.verify();

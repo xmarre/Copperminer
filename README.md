@@ -188,11 +188,23 @@ changes, or cancellation. Only matching media metadata is exported; cookies,
 headers and raw responses remain in Chrome.
 
 A stable visible page end is not proof of complete history. Captured albums
-remain partial snapshots. Stories and highlights not linked by the profile
-may require their own URLs. Expired media requires rediscovery. Capture has
-bounded navigation, response and memory limits; the captured entries are retained
-when the snapshot reaches its time or memory limit. The log reports scan outcomes
-and response/normalization counts. Live site compatibility is not guaranteed.
+remain partial. Discovery streams matching media into a temporary disk-backed
+index, so a profile can exceed the browser's per-batch limits. Automatic scans
+stop on stalled progress, request timeouts, access restrictions or cancellation.
+Completed files remain indexed in the existing archive. The temporary discovery
+index is retained for the current plan; rediscovery is required after restarting
+Copperminer. Stories and highlights not linked by the profile may require their
+own URLs.
+
+When downloading selected albums in automatic mode, Copperminer opens the detail
+page of each captured post that has not already been enriched, including
+incomplete carousels. It preserves additional offered media variants, then
+downloads and validates the selected representation. Expired media URLs trigger
+a targeted refresh rather than a full profile rescan. If the site no longer
+delivers the media, or returns an access restriction, the entry or job is reported
+incomplete. Normal Stop retains already verified capture records when possible.
+Live site compatibility and availability of original-quality representations
+are not guaranteed.
 
 ### Request pacing
 

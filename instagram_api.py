@@ -5,6 +5,7 @@ import http.cookiejar
 import json
 import os
 import re
+import secrets
 import time
 import warnings
 from contextlib import contextmanager
@@ -551,13 +552,14 @@ class Client:
             raise Error("Open a profile, post, story or highlight in Chrome before capture.")
         from instagram_capture_index import CaptureIndex
         index = CaptureIndex()
+        job_id = secrets.token_hex(16)
         retain_connection = False
         handed_off = False
         try:
             def command(path, params):
                 try:
                     status, _, data, is_json = self.bridge.request(
-                        path, False, params, self.stop, self.viewer
+                        path, False, dict(params, job=job_id), self.stop, self.viewer
                     )
                 except instagram_bridge.BridgeError as exc:
                     raise Intervention(str(exc)) from None
@@ -654,10 +656,22 @@ class Client:
         except PacingCancelled:
             try:
                 status, _, data, is_json = self.bridge.request(
-                    "capture/cancel", False, {}, None, self.viewer
+                    "capture/cancel", False, {"job": job_id}, None, self.viewer
                 )
                 retain_connection = (status == 200 and is_json and isinstance(data, dict)
-                                     and data.get("state") == "cancelled")
+                                     and data.get("state") in ("cancelled", "finished"))
+                if retain_connection and data.get("state") == "finished":
+                    records = data.get("records")
+                    if (data.get("viewer") != self.viewer or not isinstance(records, list)
+                            or len(records) > 5000):
+                        retain_connection = False
+                        raise Error("Invalid cancelled capture result.")
+                    index.add(records)
+                    data.pop("records", None)
+                    data["index"] = index
+                    self.log("Capture stopped. Retaining verified entries from the interrupted scan.")
+                    handed_off = True
+                    return data
             except instagram_bridge.BridgeError:
                 pass
             raise

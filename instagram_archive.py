@@ -656,6 +656,10 @@ class Archive:
             try:
                 fresh = refresh_captured(self.c, self.plan, category, key, post)
                 post = merge_media(post, fresh)
+                from instagram_capture_index import CaptureIndex
+                index_store = self.plan["captured"]
+                if isinstance(index_store, CaptureIndex):
+                    index_store.update_detail(category + ":" + key, post)
             except Unavailable:
                 if post.get("_capture_incomplete"):
                     raise Error("Incomplete media could not be resolved on its detail page.") from None
@@ -712,14 +716,18 @@ class Archive:
             self.db.execute("delete from scans where id=?", (scan,))
             self.db.commit()
         head, window, seen = [], [], set()
+        captured_index = p.get("capture") and hasattr(p.get("captured"), "batches")
+        count = 0
         failures = 0
         for batch in self.batches(category, key):
             for post in batch:
                 check(c.stop)
                 pid = pk(post)
-                if pid in seen:
-                    continue
-                seen.add(pid)
+                if not captured_index:
+                    if pid in seen:
+                        continue
+                    seen.add(pid)
+                count += 1
                 try:
                     self.entry(post, category, key, name, user, sync)
                 except Intervention:
@@ -738,13 +746,13 @@ class Archive:
                         )
                         break
             c.log(
-                f"{category} · {len(seen)} entries · {self.saved} saved, {self.reused} reused, {self.skipped} filtered"
+                f"{category} · {count} entries · {self.saved} saved, {self.reused} reused, {self.skipped} filtered"
             )
             if prior and window == prior and len(prior) == 12:
                 break
         if failures:
             raise Error(f"{failures} incomplete entries.")
-        if not seen:
+        if not count:
             c.log("Empty collection.")
         if sync and len(head) == 12:
             self.db.execute(

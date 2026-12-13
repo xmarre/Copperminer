@@ -2,6 +2,7 @@
 
 const $ = id => document.getElementById(id);
 let connection = null;
+let disconnecting = false;
 
 async function refreshTabs() {
   const tabs = await chrome.tabs.query({url: "https://www.instagram.com/*"});
@@ -13,7 +14,7 @@ async function refreshTabs() {
     option.textContent = tab.title || "Instagram";
     $("tab").append(option);
   }
-  $("connect").disabled = !!connection || !$("tab").options.length;
+  $("connect").disabled = disconnecting || !!connection || !$("tab").options.length;
 }
 
 function status(message) { $("status").textContent = message; }
@@ -289,14 +290,14 @@ function controls() {
   $("automatic").disabled = !!connection;
   $("refresh").disabled = !!connection;
   $("code").disabled = !!connection;
-  $("connect").disabled = !!connection || !$("tab").options.length;
+  $("connect").disabled = disconnecting || !!connection || !$("tab").options.length;
   $("disconnect").disabled = !connection;
 }
 
 $("refresh").addEventListener("click", () => refreshTabs().catch(() => status("Cannot list Instagram tabs.")));
 $("form").addEventListener("submit", async event => {
   event.preventDefault();
-  if (connection || $("connect").disabled) return;
+  if (disconnecting || connection || $("connect").disabled) return;
   const match = /^([0-9]{1,5}):([A-Za-z0-9_-]{32})$/.exec($("code").value.trim());
   const tab = Number($("tab").value);
   if (!match || Number(match[1]) < 1 || Number(match[1]) > 65535 || !Number.isInteger(tab) || tab < 1) {
@@ -324,9 +325,11 @@ $("disconnect").addEventListener("click", async () => {
   if (!c) return;
   c.closed = true;
   connection = null;
+  disconnecting = true;
   $("connect").disabled = true;
   try { await local(c, "/disconnect", {}); } catch {}
   await disposeCapture(c);
+  disconnecting = false;
   controls();
   status("Disconnected. Start a new discovery to connect again.");
 });
@@ -378,9 +381,18 @@ async function disposeCapture(c) {
 async function captureCommand(c, request) {
   try {
     if (c.closed || connection !== c) return {error: "tab"};
+    const job = request.params?.job;
+    if (typeof job !== "string" || !/^[0-9a-f]{32}$/.test(job)) return {error: "tab"};
     if (request.path === "capture/cancel") {
+      const s = c.capture;
+      if (!s || s.job !== job) return captureResult({state: "cancelled"});
+      if (["recording", "finishing"].includes(s.state) && (s.observations || s.hasAvatar()))
+        await s.finishPartial("cancelled", false);
+      const result = s.snapshot;
+      const unsafe = s.state === "failed" && !["empty", "cancelled"].includes(s.reason);
       await disposeCapture(c);
-      return captureResult({state: "cancelled"});
+      if (unsafe) return {error: "account"};
+      return captureResult(result || {state: "cancelled"});
     }
     if (request.path === "capture/prepare") {
       await disposeCapture(c);
@@ -400,7 +412,7 @@ async function captureCommand(c, request) {
       return captureResult({state: "ready", automatic: s.automatic});
     }
     const s = c.capture;
-    if (!s || s.viewer !== request.viewer) return {error: "account"};
+    if (!s || s.viewer !== request.viewer || s.job !== job) return {error: "account"};
     const indexed = Number(request.params?.indexed || 0);
     if (Number.isSafeInteger(indexed) && indexed >= s.uniqueCount) s.uniqueCount = indexed;
     if (s.state === "finished") {
