@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Read matching profile metadata from the selected Instagram document in Existing Chrome session mode. Require evidence of access for private profiles and avoid the obsolete search fallback when the profile API is unavailable. Report the profile API failure directly.
+
 ## 0.4.13 — 2026-12-13
 
 ### Fixed
