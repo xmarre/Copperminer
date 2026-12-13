@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import sqlite3
 import threading
 from contextlib import closing, contextmanager
@@ -25,7 +24,7 @@ from instagram_api import (
     pk,
     sequence,
 )
-from instagram_media import transfer
+from instagram_media import choose, score, transfer
 
 LOCK = threading.Lock()
 PRIORITY = [
@@ -70,7 +69,10 @@ def job(source, log, stop, polite):
 
 
 def label(name):
-    return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name)[:36].strip(". ") or "Untitled"
+    value = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name)[:36].strip(". ") or "Untitled"
+    if re.match(r"^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])\.", value, re.I):
+        return "_" + value
+    return value
 
 
 def highlight_id(row):
@@ -244,6 +246,7 @@ def database(root):
       CREATE INDEX IF NOT EXISTS by_media ON files(id);
       CREATE TABLE IF NOT EXISTS scans(id TEXT PRIMARY KEY, head TEXT);
       CREATE TABLE IF NOT EXISTS posts(scope TEXT, pid TEXT, members TEXT, PRIMARY KEY(scope,pid));
+      CREATE TABLE IF NOT EXISTS quality(path TEXT PRIMARY KEY, rank TEXT);
       PRAGMA user_version=2;
     """)
     return db
@@ -278,18 +281,29 @@ class Archive:
         path.mkdir(parents=True, exist_ok=True)
         return path
 
-    def existing(self, identity):
-        for path, size in self.db.execute(
-            "select path,size from files where id=?", (identity,)
+    def existing(self, identity, rank=(), preferred=None):
+        best = None
+        best_rank = ()
+        for path, size, stored in self.db.execute(
+            "select path,size,rank from files left join quality using(path) where id=? order by files.rowid desc",
+            (identity,),
         ):
+            quality = tuple(json.loads(stored)) if stored else ()
+            if (stored and rank > quality) or quality < best_rank:
+                continue
             file = self.root / path
             if (
                 file.resolve().is_relative_to(self.root)
                 and file.is_file()
                 and file.stat().st_size == size
             ):
-                return file
-        return None
+                if (
+                    best is None
+                    or quality > best_rank
+                    or file.with_suffix("") == preferred
+                ):
+                    best, best_rank = file, quality
+        return best
 
     def store(self, folder, category, key, name, post, item, index):
         pid, mid = pk(post), pk(item)
@@ -303,23 +317,34 @@ class Archive:
         base = folder / f"{pid}_{index:02}_{mid}"
         if os.name == "nt" and len(str(base)) > 245:
             raise Error("Select a shorter Instagram output path.")
-        existing = self.existing(identity)
+        row, _ = choose(item)
+        rank = score(row)[:4]
+        existing = self.existing(identity, rank, base)
         if existing:
             dest = base.with_suffix(existing.suffix)
-            if dest != existing and (
-                not dest.exists() or dest.stat().st_size != existing.stat().st_size
-            ):
+            if dest != existing and (not dest.exists() or not dest.samefile(existing)):
+                # A higher quality copy may have superseded this album's link.
+                with NamedTemporaryFile(dir=folder, delete=False) as copy:
+                    tmp = Path(copy.name)
+                tmp.unlink()
                 try:
-                    os.link(existing, dest)
-                except OSError:
-                    with NamedTemporaryFile(dir=folder, delete=False) as copy:
-                        tmp = Path(copy.name)
                     try:
-                        shutil.copyfile(existing, tmp)
-                        check(self.c.stop)
-                        os.replace(tmp, dest)
-                    finally:
-                        tmp.unlink(missing_ok=True)
+                        os.link(existing, tmp)
+                    except OSError:
+                        with tmp.open("xb") as target, existing.open("rb") as source:
+                            while block := source.read(1024 * 1024):
+                                check(self.c.stop)
+                                target.write(block)
+                    check(self.c.stop)
+                    os.replace(tmp, dest)
+                finally:
+                    tmp.unlink(missing_ok=True)
+            existing_rank = self.db.execute(
+                "select rank from quality where path=?",
+                (str(existing.relative_to(self.root)),),
+            ).fetchone()
+            if existing_rank:
+                rank = tuple(json.loads(existing_rank[0]))
             self.reused += 1
         else:
             try:
@@ -348,6 +373,7 @@ class Archive:
                 replacement = next((x for x in parts(fresh) if pk(x) == mid), None)
                 if not replacement or pk(fresh) != pid:
                     raise Error("Media changed during URL refresh.")
+                rank = score(choose(replacement)[0])[:4]
                 dest = transfer(self.c, replacement, base, self.minimum)
             if not dest:
                 self.skipped += 1
@@ -356,6 +382,10 @@ class Archive:
         self.db.execute(
             "insert or replace into files values(?,?,?)",
             (identity, str(dest.relative_to(self.root)), dest.stat().st_size),
+        )
+        self.db.execute(
+            "insert or replace into quality values(?,?)",
+            (str(dest.relative_to(self.root)), json.dumps(rank)),
         )
         self.db.commit()
         if self.sidecars:
@@ -427,6 +457,8 @@ class Archive:
                     if (
                         not file
                         or not base.with_suffix(file.suffix).is_file()
+                        or base.with_suffix(file.suffix).stat().st_size
+                        != file.stat().st_size
                         or (self.sidecars and not base.with_suffix(".json").is_file())
                     ):
                         break
@@ -486,6 +518,23 @@ class Archive:
             ).fetchone()
             if self.quick and row:
                 prior = json.loads(row[0])
+                # A history shortcut must not hide missing files in the local archive.
+                folder = self.folder(user, category, key, name)
+                prefix = str(folder.relative_to(self.root)) + os.sep
+                for path, size in self.db.execute(
+                    "select path,size from files where substr(path,1,?)=?",
+                    (len(prefix), prefix),
+                ):
+                    check(c.stop)
+                    file = self.root / path
+                    if (
+                        not file.is_file()
+                        or file.stat().st_size != size
+                        or (self.sidecars and not file.with_suffix(".json").is_file())
+                    ):
+                        prior = []
+                        c.log("Local archive incomplete. Rescanning post history.")
+                        break
             self.db.execute("delete from scans where id=?", (scan,))
             self.db.commit()
         head, window, seen = [], [], set()

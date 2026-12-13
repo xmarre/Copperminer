@@ -4,7 +4,6 @@ import asyncio
 import requests
 import imdb_gallery
 import instagram_api
-import instagram_archive
 import archived_moe
 import fourchan_links
 import avpgalaxy
@@ -3027,6 +3026,7 @@ def discover_or_load_gallery_tree(
 ):
     """Discover galleries using cached pages when possible."""
     if instagram_api.matches(root_url):
+        import instagram_archive
         return instagram_archive.discover(root_url, log, stop_flag, ig_source, ig_polite)
     pages, cached_tree = load_page_cache(root_url)
     retained_pages = pages
@@ -4327,6 +4327,7 @@ def rip_galleries(selected_albums, output_root, log, root_url, quick_scan=True, 
                   ig_plan=None, ig_source="", ig_sidecars=False):
     """Run one download job under its selected request-pacing policy."""
     if instagram_api.matches(root_url) or ig_plan is not None:
+        import instagram_archive
         return instagram_archive.download(
             root_url, selected_albums, output_root, log, ig_plan, ig_source,
             ig_sidecars, quick_scan, (min_width, min_height), stop_flag, mimic_human,

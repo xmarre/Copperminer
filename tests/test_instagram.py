@@ -1,7 +1,6 @@
 import io
 import json
 import os
-import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -320,7 +319,7 @@ class Storage(unittest.TestCase):
                 dict(media_type=8, carousel_media=[photo(1)], carousel_media_count=2)
             )
 
-    @unittest.skipUnless(shutil.which("ffmpeg"), "requires ffmpeg")
+    @unittest.skipUnless(media.ffmpeg(), "requires ffmpeg")
     def test_mixed_carousel_and_split_tracks(self):
         video = self.root / "v.mp4"
         audio = self.root / "a.mp4"
@@ -330,7 +329,7 @@ class Storage(unittest.TestCase):
         ]:
             subprocess.run(
                 [
-                    "ffmpeg",
+                    media.ffmpeg(),
                     "-v",
                     "error",
                     "-f",
@@ -398,6 +397,19 @@ class Storage(unittest.TestCase):
         for path in self.root.rglob("*.json"):
             self.assertNotIn(CDN, path.read_text())
         self.assertNotIn(CDN.encode(), next(self.root.rglob("*.sqlite3")).read_bytes())
+
+    def test_upgrade_explicit_hdr_and_windows_name(self):
+        self.assertEqual(archive.label("CON.pics"), "_CON.pics")
+        item = photo(1)
+        self.c.post = Mock(return_value=item)
+        url = api.WEB + "p/B/"
+        tree = archive.discover(url, self.log.append)
+        for flag in (False, True, False):
+            item["image_versions2"]["candidates"][0]["is_hdr"] = flag
+            archive.download(
+                url, select(tree), self.root, self.log.append, tree["_instagram"]
+            )
+        self.assertEqual(self.c.request.call_count, 2)
 
     def test_expired_refresh(self):
         self.c.post = Mock(side_effect=[photo(1), photo(1)])

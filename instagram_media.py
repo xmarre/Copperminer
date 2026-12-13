@@ -134,8 +134,8 @@ def fetch(client, row, path):
                 for block in r.iter_content(256 * 1024):
                     check(client.stop)
                     out.write(block)
-                expected = row.get("FBContentLength") or r.headers.get("Content-Length")
-                if not out.tell() or (expected and int(expected) != out.tell()):
+                lengths = (row.get("FBContentLength"), r.headers.get("Content-Length"))
+                if not out.tell() or any(n and int(n) != out.tell() for n in lengths):
                     raise requests.ConnectionError()
             return
         except PacingCancelled:
@@ -188,8 +188,20 @@ def tracks(path):
     return kinds
 
 
-def mux(video, audio, target, stop):
+def ffmpeg():
     binary = shutil.which("ffmpeg")
+    if binary:
+        return binary
+    try:
+        from imageio_ffmpeg import get_ffmpeg_exe
+
+        return get_ffmpeg_exe()
+    except (ImportError, RuntimeError, OSError):
+        return None
+
+
+def mux(video, audio, target, stop):
+    binary = ffmpeg()
     if not binary:
         raise Error(
             "FFmpeg is required to combine separate Instagram video and audio tracks."
@@ -275,7 +287,7 @@ def inspect_file(path, video, has_audio, minimum):
 
 def transfer(client, item, base, minimum):
     row, audio = choose(item)
-    if audio and not shutil.which("ffmpeg"):
+    if audio and not ffmpeg():
         raise Error(
             "Install FFmpeg to preserve separate Instagram video and audio tracks."
         )

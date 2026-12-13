@@ -13,6 +13,7 @@ A hassle-free GUI tool to recursively download full-size images from any Copperm
 - Select/Unselect all and Stop buttons — Quickly manage or cancel downloads
 - Resizable log panel — Drag to change how much space the log uses
 - 4chan support — Browse live boards/threads, download native attachments and direct media-file links in post comments (including Catbox videos), and automatically look for expired threads in supported third-party archives. Restore surviving originals into the existing 4chan folder and import browser-saved archive API JSON when automated metadata access is denied
+- Instagram support — Select posts, Reels, stories, individual highlights, tagged posts and profile pictures, with optional session reuse and metadata sidecars.
 - AvPGalaxy support — Discover movie gallery indexes and direct-image albums, following album pagination and extracting full-size links without per-image page requests
 - IMDb support — Download complete title/person photo galleries, individual media viewer photos, and combined title/person/image-type selections at original resolution
 - Yandex Images support — Paste a keyword/search phrase, an image URL, or a Yandex Images search URL; preview thumbnail results, sort by resolution/size/domain/title, follow similar-image searches, download the original/highest-resolution candidate URLs Yandex exposes, and import saved Yandex HTML when direct requests hit a CAPTCHA
@@ -198,6 +199,75 @@ that a site's scraping restrictions will allow automated access. Lower worker
 counts reduce concurrent transfers; pacing controls **request starts**, not how
 many transfers remain open. The toggle is captured when each discovery or download job starts, so concurrent jobs cannot alter one another's pacing mode.
 
+### Instagram
+
+Paste an Instagram profile, post, Reel, TV, story or highlight link. Mobile
+links, user-prefixed post links and share links that redirect to a supported
+Instagram page are accepted. A direct HTTPS media link on a supported Instagram
+or Facebook CDN downloads that representation only. A direct link cannot
+recover an expired signature or identify a higher-quality alternative.
+
+1. Choose a session in the Instagram row. Use **Public** for visible public
+   posts and profiles. Sign in for stories, highlights, tagged posts and the
+   separate Reels feed. Instagram can require sign-in for public pages too.
+2. Select **Discover Galleries**. Profile discovery lists the collections and
+   individual highlights. Use **Select All** or select the albums you want.
+   The Posts feed includes pinned and collaboration posts that Instagram returns.
+3. Choose an output folder and start the download. Copperminer processes active
+   stories first, then highlights, profile pictures and the selected feeds.
+   It fetches feed pages during download. An unknown count means the collection
+   has not been traversed. Use **Stop** to cancel. A request already in flight
+   may take until its timeout to return.
+
+**Sessions.** Browser login opens an installed Chrome or Edge with a separate
+profile under the current user's local application data folder
+(`Copperminer/instagram-browser`). Complete sign-in, two-factor authentication
+and verification in the browser. The browser manages its session on disk.
+Remove that dedicated profile with the browser closed to forget the account.
+
+Firefox, Chrome and Edge also support importing cookies from the local browser
+when the OS permits. Profile locks and Windows browser encryption can prevent
+import. In that case use Browser login or **Choose cookie file** with a Netscape
+export for one account. Keep exports private and outside the archive. Copperminer
+does not save a copy of imported cookies or their source path in settings.
+Change the source or file and discover again to switch accounts. Use only
+accounts with permission to view the content. Resolve login or checkpoint
+errors in the browser before retrying. Respect rate-limit instructions.
+
+**Organization and updates.** Files go under
+`Instagram/username_ID/collection/postID_position_mediaID.ext`. Highlight
+folders include the collection ID. The first folder name stays stable across
+renames. Direct links use a path-derived ID. The SQLite index in the Instagram
+folder tracks completed files and scan boundaries. Keep it with the archive.
+Duplicates use hard links where available, so editing a linked file can affect
+other collections. Otherwise Copperminer copies the file locally. It never
+prunes deleted posts. Optional **JSON sidecars** contain selected post metadata
+and can contain private text.
+
+Quick scan stops the Posts feed after matching a sequence of 12 previously
+indexed entries in order. It excludes explicitly marked pins. Older edits,
+backdated additions and reordered posts can escape this shortcut. Clear
+**Quick scan** for a full traversal. Stories, highlights, Reels and tagged
+collections are scanned afresh. An interrupted scan discards the Posts shortcut.
+Run discovery again to restart pagination and reuse completed transfers.
+File reuse checks identity and size. It does not detect same-size corruption.
+Instagram jobs run sequentially within one process. Do not run multiple copies
+against the same destination.
+
+**Quality.** Copperminer ranks available candidates using preview flags,
+explicit HDR signals, dimensions and bitrate where present. When metadata
+is missing, Instagram's ordering can determine the result. The selected
+image bytes retain embedded profiles, metadata and gain maps. SDR viewers
+may show only the base image. Instagram can supply a transformed or SDR-only
+version. Neither original upload quality nor HDR availability is guaranteed.
+
+Separate full-file DASH tracks require FFmpeg. Windows setup includes
+`imageio-ffmpeg` as a fallback. On other platforms install FFmpeg on PATH.
+The muxer copies streams without re-encoding. Protected, multi-period and
+segmented-only streams are unsupported. Instagram can change its web interfaces
+or withhold entries. An incomplete collection is reported in the log. A
+successful traversal describes only the entries the current session received.
+
 ### AvPGalaxy galleries
 
 Paste an individual AvPGalaxy gallery URL, such as
@@ -284,7 +354,7 @@ Filtered selections use a separate stable subfolder. IMDb's gallery API supplies
 
 ## Limitations
 
-- Supports Coppermine, AvPGalaxy movie galleries, IMDb title/person photo galleries, 4chan, Yandex Images text/reverse search, and a small set of rule-based sites (initially ThePlace2 and LiveJournal photos): other galleries may fail
+- Supports Coppermine, Instagram, AvPGalaxy movie galleries, IMDb title/person photo galleries, 4chan, Yandex Images text/reverse search, and a small set of rule-based sites (initially ThePlace2 and LiveJournal photos): other galleries may fail
 - IMDb support downloads the images exposed by the selected public gallery. A series gallery does not recursively enumerate separate episode galleries, and a person's gallery does not recursively enumerate every film in their filmography. Use the corresponding title/episode URLs to download those galleries. IMDb may block or restrict API access; Copperminer reports that condition explicitly.
 - Yandex support depends on Yandex's public HTML and can be rate-limited or CAPTCHA-gated by Yandex. Copperminer detects CAPTCHA/block pages, retries with alternate hosts, supports explicit opt-in local browser cookie reuse, and supports saved-HTML import as a manual fallback. Some result file sizes are only available after probing.
 - No thumbnails or junk: heuristically skips thumbnails and UI icons to save only the original images
