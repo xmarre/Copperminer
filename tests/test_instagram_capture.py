@@ -47,7 +47,8 @@ class CapturePlan(unittest.TestCase):
         plan = tree["_instagram"]
         self.assertTrue(plan["capture"])
         self.assertTrue(plan["incomplete"])
-        self.assertEqual(plan["captured"]["Posts:"], [photo(11)])
+        self.assertEqual([x["pk"] for x in plan["captured"]["Posts:"]], ["11"])
+        self.assertEqual(plan["captured"]["Posts:"][0]["image_versions2"], photo(11)["image_versions2"])
         self.assertEqual(plan["scope"], "test-scope")
         self.assertEqual(tree["albums"][0]["name"], "Posts (1 captured)")
         self.c.capture.assert_called_once_with("Profile", "example", "")
@@ -191,8 +192,8 @@ class BrowserCaptureIntegration(unittest.TestCase):
                         captured = plan["captured"]["Posts:"]
                         self.assertEqual([x["pk"] for x in captured], ["111"])
                         self.assertTrue(captured[0]["image_versions2"]["candidates"][0]["has_gain_map"])
-                        self.assertNotIn("not-for-export", json.dumps(plan))
-                        self.assertNotIn("fixture-only", json.dumps(plan))
+                        self.assertNotIn("not-for-export", json.dumps(dict(plan, captured=dict(plan["captured"]))))
+                        self.assertNotIn("fixture-only", json.dumps(dict(plan, captured=dict(plan["captured"]))))
                         self.assertEqual(requests_seen, ["/api/graphql"])
                         self.assertEqual(worker.evaluate("leases.size"), 0)
                         with tempfile.TemporaryDirectory() as output, patch.object(

@@ -78,8 +78,9 @@ def discover_capture(c, url, kind, value, detail):
         labels[handle] = category if not key else "Highlight " + key
     # A profile picture is a separate representation of the target profile,
     # never an arbitrary image URL from the response.
-    if kind == "Profile" and not detail and any(cdn(str(user.get(k, ""))) for k in
-            ("profile_pic_url", "profile_pic_url_hd")):
+    if kind == "Profile" and not detail and (
+            any(cdn(str(user.get(k, ""))) for k in ("profile_pic_url", "profile_pic_url_hd"))
+            or user.get("hd_profile_pic_versions")):
         picture = avatar(user)
         index.add([{"category": "Profile Pictures", "key": "", "item": picture}])
         labels["Profile Pictures:"] = "Profile Pictures"
@@ -88,7 +89,8 @@ def discover_capture(c, url, kind, value, detail):
         raise Intervention("No supported media metadata captured. Browse the target and capture again.")
 
     plan = dict(kind=kind, value=value, detail=detail, scope=c.scope, root=digest(url),
-                user=user, albums={}, captured=index, capture=True, incomplete=True)
+                user=user, albums={}, captured=index, capture=True, incomplete=True,
+                automatic=snapshot.get("automatic") is True)
     tree = dict(name="@" + name + " (captured)", type="category", url="ig:root",
                 adapter="instagram", albums=[], children=[], incomplete=True, _instagram=plan)
     for handle, count in counts.items():
@@ -100,11 +102,10 @@ def discover_capture(c, url, kind, value, detail):
     if isinstance(coverage, dict):
         for handle, status in coverage.items():
             if isinstance(handle, str) and re.fullmatch(r"(?:Posts|Reels|Tagged|Stories|Highlights):[0-9]*", handle) and status in (
-                    "visible-end", "pagination-end", "pagination-stalled", "page-observed", "no-main", "network-busy", "step-limit", "memory-limit", "time-limit"):
+                    "visible-end", "pagination-end", "pagination-stalled", "page-observed", "no-main", "network-busy", "step-limit", "memory-limit", "time-limit", "unavailable", "access-limited"):
                 c.log(f"Browser scan {handle.rstrip(':')}: {status}.")
-    if snapshot.get("stopReason") in ("memory-limit", "time-limit"):
-        c.log("Browser capture reached its bounded resource limit. Retaining captured entries; "
-              "collection coverage is incomplete.")
+    if snapshot.get("stopReason") in ("memory-limit", "time-limit", "scope", "navigation", "unavailable"):
+        c.log("Browser scan stopped before all collections were acquired. Retaining verified entries.")
     c.log(f"Captured {sum(counts.values())} entries in {len(counts)} albums. "
           "Only media delivered during this browsing session is included.")
     return tree

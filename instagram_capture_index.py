@@ -34,7 +34,15 @@ def merge_media(old, new):
         raise Error("Conflicting captured media identity.")
     if old.get("media_type") != new.get("media_type"):
         raise Error("Conflicting captured media type.")
+    if new.get("_capture_incomplete") is True and old.get("_capture_incomplete") is not True:
+        return old
+    if old.get("_capture_incomplete") is True and new.get("_capture_incomplete") is not True:
+        result = {**old, **new}
+        result.pop("_capture_incomplete", None)
+        return result
     result = {**old, **new}
+    if old.get("_capture_detail") or new.get("_capture_detail"):
+        result["_capture_detail"] = True
     if old.get("media_type") == 8:
         a, b = old.get("carousel_media"), new.get("carousel_media")
         if a and b:
@@ -51,13 +59,6 @@ def merge_media(old, new):
         result["display_resources"] = merge_candidates(old.get("display_resources"), new.get("display_resources"))
     elif old.get("media_type") == 2:
         result["video_versions"] = merge_candidates(old.get("video_versions"), new.get("video_versions"))
-    if new.get("_capture_incomplete") is not True and (
-            new.get("carousel_media") or new.get("image_versions2") or
-            new.get("display_url") or new.get("video_versions") or
-            new.get("video_dash_manifest") or new.get("video_url")):
-        result.pop("_capture_incomplete", None)
-    if old.get("_capture_incomplete") is not True and new.get("_capture_incomplete") is True:
-        result.pop("_capture_incomplete", None)
     return result
 
 

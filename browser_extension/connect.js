@@ -355,6 +355,7 @@ function renderCapture(s) {
     ready: "Ready to capture " + s.kind + " " + s.value + ". Click Start capture.",
     recording: (s.automatic ? "Automatic capture running. " : "Recording. Browse the target. ") + "Captured entries: " + s.observations,
     finishing: "Finishing capture...",
+    stopping: "Stopping capture and retaining verified records...",
     finished: "Captured " + s.observations + " entries. Select albums in Copperminer.",
     failed: "Capture stopped. " + (s.reason || "Reconnect and start again."),
   };
@@ -388,7 +389,9 @@ async function captureCommand(c, request) {
       if (c.closed || connection !== c) return {error: "tab"};
       if (!identity || identity.viewer !== request.viewer ||
           (c.automatic && c.viewer !== request.viewer)) return {error: "account"};
-      const s = new BrowserCapture(c, request, currentCaptureIdentity, renderCapture);
+      const s = new BrowserCapture(c, request, currentCaptureIdentity, value => {
+        if (connection === c && !c.closed && c.capture === value) renderCapture(value);
+      });
       if (!s.automatic && !(await s.inScope())) return captureResult({state: "failed", reason: "scope"});
       if (c.closed || connection !== c) return {error: "tab"};
       c.capture = s;
@@ -406,7 +409,8 @@ async function captureCommand(c, request) {
     }
     if (s.state === "failed") await s.detach();
     const records = ["recording", "finishing"].includes(s.state) ? s.drain() : [];
-    return captureResult({state: s.state, reason: s.reason, stats: {...s.stats},
+    return captureResult({state: s.state === "stopping" ? "finishing" : s.state,
+      reason: s.reason, stats: {...s.stats},
       viewer: s.viewer, user: s.user, records, count: s.observations,
       category: s.route?.category || ""});
   } catch {

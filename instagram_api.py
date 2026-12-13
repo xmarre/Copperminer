@@ -617,7 +617,10 @@ class Client:
                         "cancelled": "Browser capture cancelled.",
                         "rejected": "Instagram rejected a metadata request during capture. Capture stopped; resolve access or rate-limit requirements in Chrome.",
                     }
-                    raise Intervention(messages.get(reason, "Browser capture failed. Reconnect and try again."))
+                    message = messages.get(reason, "Browser capture failed. Reconnect and try again.")
+                    if automatic and reason == "empty":
+                        raise Unavailable(message)
+                    raise Intervention(message)
                 if new_state not in ("ready", "recording", "finishing"):
                     raise Error("Invalid browser capture state.")
                 if new_state != state and new_state == "recording":

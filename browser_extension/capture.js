@@ -39,6 +39,9 @@ function captureRoute(scope, value) {
   if (u.origin !== "https://www.instagram.com" || u.username || u.password) return null;
   const p = u.pathname.split("/").filter(Boolean);
   if (scope.kind === "Profile") {
+    if (scope.detail === "avatar")
+      return p.length === 1 && captureSameName(p[0], scope.value) ?
+        {category: "Posts", key: ""} : null;
     if (!scope.detail && p.length === 3 && p[0] === "stories" &&
         p[1] === "highlights" && scope.highlights?.has(p[2]))
       return {category: "Highlights", key: p[2]};
@@ -70,7 +73,11 @@ function captureRoute(scope, value) {
 function captureMetadataURL(value) {
   try {
     const u = new URL(value);
-    if (u.origin !== "https://www.instagram.com") return false;
+    if (u.username || u.password || u.protocol !== "https:" || u.port) return false;
+    if (u.hostname === "i.instagram.com") return /^\/graphql_www\/?$/.test(u.pathname);
+    if (u.hostname === "graphql.instagram.com")
+      return /^\/(?:graphql(?:\/query)?|api\/graphql)\/?$/.test(u.pathname);
+    if (u.hostname !== "www.instagram.com") return false;
     return /^\/(?:api\/graphql(?:\/|$)|graphql\/query(?:\/|$)|api\/v1\/(?:feed\/|clips\/|highlights\/|usertags\/|media\/|users\/))/.test(u.pathname);
   } catch { return false; }
 }
@@ -86,6 +93,11 @@ function captureOwner(node) {
     const url = captureURL(node[k]);
     if (url) result[k] = url;
   }
+  const idValue = captureID(node.profile_pic_id);
+  if (idValue) result.profile_pic_id = idValue;
+  const variants = captureCandidates(node.hd_profile_pic_versions);
+  const info = captureCandidates(node.hd_profile_pic_url_info ? [node.hd_profile_pic_url_info] : []);
+  if (variants.length || info.length) result.hd_profile_pic_versions = [...variants, ...info];
   return result;
 }
 
@@ -120,7 +132,7 @@ function captureCandidates(rows) {
   return [...result.values()];
 }
 
-function captureMedia(node, fallbackOwner = null, depth = 0) {
+function captureMedia(node, fallbackOwner = null, depth = 0, allowIncomplete = false) {
   if (!node || typeof node !== "object" || depth > 1) return null;
   const pk = captureID(node.pk), id = captureID(node.id);
   if (pk && id && pk !== id) return null;
@@ -152,13 +164,15 @@ function captureMedia(node, fallbackOwner = null, depth = 0) {
   if (typeof caption === "string") item.caption = {text: caption.slice(0, 10000)};
   if (typeof node.accessibility_caption === "string")
     item.accessibility_caption = node.accessibility_caption.slice(0, 4000);
+  const incomplete = () => allowIncomplete && depth === 0 && item.code ?
+    {...item, _capture_incomplete: true} : null;
   if (type === 8) {
     if (!children || !children.length || children.length > 64 ||
         (node.carousel_media_count != null && Number(node.carousel_media_count) !== children.length))
-      return null;
+      return incomplete();
     const parts = children.map(child => captureMedia(child, user, depth + 1));
     if (parts.some(part => !part || part.media_type === 8 || part.user.pk !== user.pk) ||
-        new Set(parts.map(part => part.pk)).size !== parts.length) return null;
+        new Set(parts.map(part => part.pk)).size !== parts.length) return incomplete();
     item.carousel_media = parts;
     item.carousel_media_count = parts.length;
     return item;
@@ -171,13 +185,13 @@ function captureMedia(node, fallbackOwner = null, depth = 0) {
     if (typeof manifest === "string" && manifest.length <= 1024 * 1024)
       item.video_dash_manifest = manifest;
     if (typeof node.has_audio === "boolean") item.has_audio = node.has_audio;
-    if (!item.video_versions.length && !item.video_url && !item.video_dash_manifest) return null;
+    if (!item.video_versions.length && !item.video_url && !item.video_dash_manifest) return incomplete();
   } else {
     item.image_versions2 = {candidates: captureCandidates(node.image_versions2?.candidates)};
     item.display_resources = captureCandidates(node.display_resources);
     const photo = captureURL(node.display_url);
     if (photo) item.display_url = photo;
-    if (!item.image_versions2.candidates.length && !item.display_resources.length && !item.display_url) return null;
+    if (!item.image_versions2.candidates.length && !item.display_resources.length && !item.display_url) return incomplete();
   }
   return item;
 }
@@ -202,7 +216,7 @@ function captureTagTarget(node, username) {
   return new Set(owners.map(user => user.pk)).size === 1 ? owners[0] : null;
 }
 
-function collectCapture(root, scope, route, accept, stats) {
+function collectCapture(root, scope, route, accept, stats, acceptProfile) {
   const stack = [{node: root, reel: null, storyContext: false}];
   let visited = 0;
   while (stack.length) {
@@ -225,12 +239,14 @@ function collectCapture(root, scope, route, accept, stats) {
     }
     if (captureLooksLikeMedia(node)) {
       stats.candidates++;
-      const media = captureMedia(node, reel?.user);
+      const media = captureMedia(node, reel?.user, 0,
+        scope.automatic && scope.kind === "Profile" && ["Posts", "Reels", "Tagged"].includes(route.category));
       if (!media) continue;
       stats.normalized++;
       let category = route.category, target = media.user;
       if (scope.kind === "Post") {
         if (media.code !== scope.value) continue;
+        media._capture_detail = true;
       } else if (category === "Highlights") {
         if (reel?.highlight !== route.key ||
             (scope.kind === "Profile" && !captureSameName(media.user.username, scope.value))) continue;
@@ -250,6 +266,7 @@ function collectCapture(root, scope, route, accept, stats) {
         if (category === "Posts" && !scope.detail && media.product_type === "clips")
           category = "Reels";
       }
+      if (scope.kind === "Profile" && scope.detail === "avatar") continue;
       accept({category, key: route.key, item: media, target,
         ...(category === "Tagged" ? {tagged_target: target.pk} : {})});
       continue;
@@ -260,6 +277,17 @@ function collectCapture(root, scope, route, accept, stats) {
       // direct messaging or authentication objects.
       if (/^(?:comments|likers|likers_info|suggested_users|suggested_profiles|recommendations|direct_inbox|inbox|viewer|viewer_data|session|credentials|tokens)$/i.test(key))
         continue;
+      if (scope.kind === "Profile" && /^(?:xig_user_by_username|xdt_api__v1__users__web_profile_info)$/.test(key)) {
+        const profile = child.user || child.data?.user || child;
+        const user = captureOwner(profile);
+        if (user && captureSameName(user.username, scope.value)) {
+          // A profile picture does not establish access to private posts.
+          // Only the site's delivered media are accepted separately.
+          acceptProfile(user, profile.is_private === true &&
+            user.pk !== scope.viewer &&
+            (profile.followed_by_viewer === false || profile.friendship_status?.following === false));
+        }
+      }
       const isReel = /(?:^|_)reels_media(?:__connection)?$|^(?:reels|reel|story_reel)$/.test(key);
       stack.push({node: child, reel: key === "items" ? nextReel : reel,
         storyContext: storyContext || isReel});
@@ -338,7 +366,14 @@ function mergeCaptureMedia(old, fresh) {
     }
     return [...values.values()].slice(0, 128);
   }
+  if (old._capture_detail || fresh._capture_detail) out._capture_detail = true;
+  if (fresh._capture_incomplete && !old._capture_incomplete) return old;
+  if (old._capture_incomplete && !fresh._capture_incomplete) {
+    delete out._capture_incomplete;
+    return out;
+  }
   if (old.media_type === 8) {
+    if (!old.carousel_media || !fresh.carousel_media) return out;
     if (old.carousel_media.length !== fresh.carousel_media.length ||
         old.carousel_media.some((v, i) => v.pk !== fresh.carousel_media[i].pk)) return old;
     out.carousel_media = old.carousel_media.map((v, i) => mergeCaptureMedia(v, fresh.carousel_media[i]));
@@ -361,6 +396,8 @@ class BrowserCapture {
     this.highlights = new Set();
     this.coverage = {};
     this.stopReason = "";
+    this.privateUnavailable = false;
+    this.navigationStatus = 0;
     this.kind = request.params.kind;
     this.value = request.params.value;
     this.detail = request.params.detail || "";
@@ -502,9 +539,12 @@ class BrowserCapture {
       const r = p.response;
       // A refused document navigation is also an access rejection, not an
       // empty page or a reason to try another extraction route.
-      if (p.frameId === this.frame && p.type === "Document" &&
-          [401, 403, 429].includes(r.status)) {
-        void this.fail("rejected"); return;
+      if (p.frameId === this.frame && p.type === "Document") {
+        if ([401, 403, 429].includes(r.status)) {
+          void this.fail("rejected"); return;
+        }
+        if ([404, 410].includes(r.status) && captureRoute(this, r.url))
+          this.navigationStatus = r.status;
       }
       if (!this.route || p.frameId !== this.frame || p.loaderId !== this.loader ||
           !["XHR", "Fetch"].includes(p.type) || !captureMetadataURL(r.url)) return;
@@ -512,7 +552,7 @@ class BrowserCapture {
       if (r.status === 401 || r.status === 403 || r.status === 429) {
         void this.fail("rejected"); return;
       }
-      if (r.status !== 200 || !/(?:json|javascript|text\/plain)/i.test(r.mimeType || "")) return;
+      if (r.status !== 200 || !/(?:json|javascript|text\/plain|multipart\/mixed)/i.test(r.mimeType || "")) return;
       if (this.pending.size >= 256) { void this.fail("limit"); return; }
       this.pending.set(p.requestId, {generation: this.generation, route: {...this.route}});
     } else if (method === "Network.loadingFailed") {
@@ -568,7 +608,8 @@ class BrowserCapture {
         const next = capturePagination(root, record.route);
         if (next !== null)
           this.pagination.set(record.route.category + ":" + record.route.key, next);
-        collectCapture(root, this, record.route, record => this.accept(record), this.stats);
+        collectCapture(root, this, record.route, record => this.accept(record), this.stats,
+          (user, unavailable) => this.acceptProfile(user, unavailable));
       }
       this.render(this);
     } catch (e) {
@@ -578,12 +619,27 @@ class BrowserCapture {
     }
   }
 
+  acceptProfile(user, unavailable = false) {
+    if (this.closed || this.c.closed || !["recording", "finishing"].includes(this.state)) return;
+    if (this.user && (this.user.pk !== user.pk || !captureSameName(this.user.username, user.username))) {
+      void this.fail("account");
+      return;
+    }
+    const before = this.user || {};
+    this.user = {...before, ...user};
+    this.user.hd_profile_pic_versions = captureCandidates([
+      ...(before.hd_profile_pic_versions || []), ...(user.hd_profile_pic_versions || []),
+    ]);
+    if (unavailable) this.privateUnavailable = true;
+  }
+
   accept(record) {
-    if (this.closed || this.stopReason || !["recording", "finishing"].includes(this.state)) return;
+    if (this.closed || this.c.closed || this.stopReason || !["recording", "finishing"].includes(this.state)) return;
     const {target, ...entry} = record;
     if (this.user && (this.user.pk !== target.pk || !captureSameName(this.user.username, target.username)))
       return;
-    this.user = {...this.user, ...target};
+    this.acceptProfile(target);
+    if (this.state === "failed" || this.state === "stopping") return;
     const key = entry.category + ":" + entry.key + ":" + entry.item.pk;
     const previous = this.records.get(key);
     if (previous) entry.item = mergeCaptureMedia(previous.item, entry.item);
@@ -626,7 +682,7 @@ class BrowserCapture {
         let total = 0;
         for (const script of document.querySelectorAll('script[type="application/json"]')) {
           const text = script.textContent || "";
-          if (!/(?:image_versions2|display_resources|video_versions|video_url|carousel_media|GraphImage|GraphVideo|GraphSidecar)/.test(text))
+          if (!/(?:image_versions2|display_resources|video_versions|video_url|carousel_media|GraphImage|GraphVideo|GraphSidecar|xig_user_by_username|xdt_api__v1__users__web_profile_info)/.test(text))
             continue;
           total += text.length;
           if (total > 8 * 1024 * 1024) break;
@@ -646,7 +702,10 @@ class BrowserCapture {
     for (const value of result.values) {
       for (const root of captureParse(value)) {
         this.stats.bootstrap++;
-        collectCapture(root, this, route, entry => this.accept(entry), this.stats);
+        if (captureRestriction(root)) { await this.fail("rejected"); return null; }
+        if (root?.status === "fail" || (Array.isArray(root?.errors) && root.errors.length)) continue;
+        collectCapture(root, this, route, entry => this.accept(entry), this.stats,
+          (user, unavailable) => this.acceptProfile(user, unavailable));
       }
     }
     return route;
@@ -657,6 +716,7 @@ class BrowserCapture {
     if (!this.active() || !expected) throw new Error("scope");
     const previous = this.generation;
     this.route = null;
+    this.navigationStatus = 0;
     this.pending.clear();
     this.inflight.clear();
     this.pagination.delete(expected.category + ":" + expected.key);
@@ -667,6 +727,7 @@ class BrowserCapture {
     while (this.active() && Date.now() < deadline) {
       const tab = await chrome.tabs.get(this.target.tabId);
       if (this.generation !== previous && tab.status === "complete") {
+        if ([404, 410].includes(this.navigationStatus)) throw new Error("unavailable");
         const identity = await this.verify();
         if (identity) {
           if (identity.route.category !== expected.category || identity.route.key !== expected.key)
@@ -746,8 +807,9 @@ class BrowserCapture {
       stable = page.bottom && now === signature ? stable + 1 : 0;
       signature = now;
       this.render(this);
-      if (!scrolling || stable >= 3) {
-        this.coverage[key] = scrolling ?
+      if (!scrolling || this.privateUnavailable ||
+          stable >= (this.pagination.get(key) === true ? 8 : 3)) {
+        this.coverage[key] = this.privateUnavailable ? "access-limited" : scrolling ?
           (this.pagination.get(key) === true ? "pagination-stalled" :
             this.pagination.get(key) === false ? "pagination-end" : "visible-end") : "page-observed";
         return [...links];
@@ -759,16 +821,36 @@ class BrowserCapture {
     return [...links];
   }
 
+  async scanSafely(url, scrolling) {
+    try {
+      return await this.scanPage(url, scrolling);
+    } catch (e) {
+      if (e.message !== "unavailable") throw e;
+      const route = captureRoute(this, url);
+      if (route) this.coverage[route.category + ":" + route.key] = "unavailable";
+      // Continue only if this ordinary 404/410 document still identifies
+      // the same viewer. Otherwise stop and retain earlier verified rows.
+      const current = await this.identity(this.c, this.viewer);
+      if (current?.changed) throw new Error("account");
+      if (!current || current.viewer !== this.viewer) {
+        this.stopReason = "unavailable";
+        await this.finishPartial("unavailable", true);
+      }
+      return [];
+    }
+  }
+
   async runAutomatic() {
     const base = "https://www.instagram.com/";
     const name = this.value;
     this.automaticDeadline = Date.now() + 720000;
-    const more = () => this.active() && !this.stopReason && Date.now() < this.automaticDeadline;
+    const more = () => this.active() && !this.privateUnavailable &&
+      !this.stopReason && Date.now() < this.automaticDeadline;
     try {
       if (this.kind === "Profile") {
         const route = this.detail || "posts";
-        const path = route === "posts" ? name + "/" : name + "/" + route + "/";
-        const links = await this.scanPage(base + path, true);
+        const path = ["posts", "avatar"].includes(route) ? name + "/" : name + "/" + route + "/";
+        const links = await this.scanSafely(base + path, route !== "avatar");
         if (!this.detail && more()) {
           // Follow only first-party story/highlight links actually present
           // on the target profile. Never guess highlight IDs.
@@ -786,26 +868,28 @@ class BrowserCapture {
           }
           for (const sub of ["reels", "tagged"]) {
             if (!more()) break;
-            await this.scanPage(base + name + "/" + sub + "/", true);
+            await this.scanSafely(base + name + "/" + sub + "/", true);
           }
-          if (story && more()) await this.scanPage(story, false);
+          if (story && more()) await this.scanSafely(story, false);
           for (const id of this.highlights) {
             if (!more()) break;
-            await this.scanPage(base + "stories/highlights/" + id + "/", false);
+            await this.scanSafely(base + "stories/highlights/" + id + "/", false);
           }
         }
       } else {
         const path = this.kind === "Stories" ? "stories/" + name + "/" + (this.detail ? this.detail + "/" : "") :
           this.kind === "Highlights" ? "stories/highlights/" + name + "/" :
           (this.detail === "reel" ? "reel/" : "p/") + name + "/";
-        await this.scanPage(base + path, false);
+        await this.scanSafely(base + path, false);
       }
       if (this.active()) {
         if (Date.now() >= this.automaticDeadline) this.stopReason ||= "time-limit";
-        await this.finish();
+        if (this.navigationStatus === 404 || this.navigationStatus === 410)
+          await this.finishPartial("unavailable", false);
+        else await this.finish();
       }
     } catch (e) {
-      if (this.active()) await this.fail(["scope", "account", "limit", "navigation"].includes(e.message) ?
+      if (this.active()) await this.fail(["scope", "account", "limit", "navigation", "unavailable"].includes(e.message) ?
         e.message : "debugger");
     }
   }
@@ -828,10 +912,12 @@ class BrowserCapture {
           route.key !== final.route.key || identity.route.category !== route.category ||
           identity.route.key !== route.key) { await this.fail("scope"); return; }
       if (this.closed || this.state !== "finishing") return;
-      if (!this.observations || !this.user) { await this.fail("empty"); return; }
+      if (!this.user || (!this.observations && !this.hasAvatar())) {
+        await this.fail("empty"); return;
+      }
       this.c.documentId = final.documentId;
       const snapshot = {state: "finished", viewer: this.viewer, user: this.user,
-        stats: {...this.stats}, coverage: {...this.coverage},
+        automatic: this.automatic, stats: {...this.stats}, coverage: {...this.coverage},
         stopReason: this.stopReason};
       await this.detach();
       if (this.closed || this.state !== "finishing") return;
@@ -878,8 +964,53 @@ class BrowserCapture {
     }
   }
 
+  hasAvatar() {
+    return this.kind === "Profile" && ["", "avatar"].includes(this.detail) &&
+      !!(this.user?.profile_pic_url || this.user?.profile_pic_url_hd ||
+        this.user?.hd_profile_pic_versions?.length);
+  }
+
+  async finishPartial(reason, knownUnavailable) {
+    if (this.closed || this.c.closed || !["recording", "finishing"].includes(this.state)) return;
+    this.state = "stopping";
+    this.stopReason ||= reason;
+    // Do not read the new document or start more navigation. Earlier
+    // records were already bound to the verified account and target.
+    let identity = null;
+    try { identity = await this.identity(this.c, this.viewer); } catch {}
+    if (this.closed || this.c.closed) return;
+    if (identity?.changed || (!identity && !knownUnavailable)) {
+      this.state = "failed";
+      this.reason = "account";
+      this.records.clear();
+      await this.detach();
+      this.render(this);
+      return;
+    }
+    if (!this.user || (!this.observations && !this.hasAvatar())) {
+      this.state = "failed";
+      this.reason = "empty";
+      await this.detach();
+      this.render(this);
+      return;
+    }
+    if (identity?.documentId) this.c.documentId = identity.documentId;
+    await this.detach();
+    if (this.closed || this.c.closed || this.state !== "stopping") return;
+    this.snapshot = {state: "finished", viewer: this.viewer, user: this.user,
+      automatic: this.automatic, records: this.drain(), stats: {...this.stats},
+      coverage: {...this.coverage}, stopReason: this.stopReason};
+    this.state = "finished";
+    this.render(this);
+  }
+
   async fail(reason) {
-    if (this.closed || this.state === "failed" || this.state === "finished") return;
+    if (this.closed || this.c.closed || ["failed", "finished", "stopping"].includes(this.state)) return;
+    if (this.automatic && ["scope", "navigation", "unavailable"].includes(reason) &&
+        (this.observations || this.hasAvatar())) {
+      await this.finishPartial(reason, reason === "unavailable");
+      return;
+    }
     this.state = "failed";
     this.reason = reason;
     this.records.clear();
