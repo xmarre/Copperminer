@@ -268,10 +268,15 @@ image bytes retain embedded profiles, metadata and gain maps. SDR viewers
 may show only the base image. Instagram can supply a transformed or SDR-only
 version. Neither original upload quality nor HDR availability is guaranteed.
 
-The index stores measured dimensions for images and track presence for videos.
-Install ffprobe on PATH for video dimensions, codec, frame rate and HDR transfer
-information when available. Minimum image dimensions also apply when reusing
-files across albums. Changing the filter leaves existing files in place.
+The index stores measured image dimensions and video track characteristics.
+Copperminer uses ffprobe on PATH or the included PyAV library to inspect video
+dimensions, codec, frame rate and HDR transfer signaling. Missing measurements
+remain unknown. Incomplete video records are rechecked when reused. Existing
+media is replaced only when verified characteristics justify the change.
+Incomparable representations and lower-resolution versions needed to recover
+audio are retained as additional files with a stable `_variant_` suffix.
+Minimum image dimensions also apply when reusing files across albums. Changing
+the filter leaves existing files in place.
 
 Separate full-file DASH tracks require FFmpeg. Windows setup includes
 `imageio-ffmpeg` as a fallback. On other platforms install FFmpeg on PATH.

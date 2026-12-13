@@ -25,10 +25,15 @@ from instagram_api import (
     sequence,
 )
 from instagram_media import (
+    belongs,
     characteristics,
     choose,
+    compare_quality,
+    destination,
+    incomplete_video,
     measured_rank,
     needs_upgrade,
+    signature,
     transfer,
 )
 
@@ -313,7 +318,7 @@ class Archive:
         path.mkdir(parents=True, exist_ok=True)
         return path
 
-    def existing(self, identity, preferred):
+    def existing(self, identity, preferred, row=None, local_only=False):
         matches = []
         for path, size, stored in self.db.execute(
             "select path,size,facts from files left join verified using(path) where id=?",
@@ -326,27 +331,48 @@ class Archive:
                 and file.stat().st_size == size
             ):
                 continue
-            if stored:
-                info = json.loads(stored)
-            else:
+            if local_only and not belongs(file, preferred):
+                continue
+            info = json.loads(stored) if stored else {}
+            if not stored or incomplete_video(info):
                 try:
-                    info = characteristics(file)
-                except (Error, OSError):
+                    current = characteristics(file)
+                except (Error, OSError, ValueError, SyntaxError):
                     continue
-                self.db.execute(
-                    "insert or replace into verified values(?,?)",
-                    (path, json.dumps(info)),
-                )
+                # Preserve the source fingerprint and any earlier measurements
+                # that a currently unavailable inspector cannot reproduce.
+                updated = dict(info)
+                updated.update({k: v for k, v in current.items() if v is not None})
+                if updated != info or not stored:
+                    self.db.execute(
+                        "insert or replace into verified values(?,?)",
+                        (path, json.dumps(updated)),
+                    )
+                info = updated
             matches.append((file, info))
-        return max(
+        if row and row.get("requires_audio"):
+            complete = [pair for pair in matches if pair[1].get("audio")]
+            if complete:
+                matches = complete
+        best = max(
             matches,
             key=lambda pair: (
                 measured_rank(pair[1]),
                 bool(pair[1].get("audio")),
+                belongs(pair[0], preferred),
                 pair[0].with_suffix("") == preferred,
             ),
             default=(None, None),
         )
+        if row and best[0]:
+            # A previously attempted representation can be incomparable with
+            # the canonical file. Reuse it instead of repeatedly downloading it.
+            exact = [pair for pair in matches if pair[1].get("source") == signature(row)]
+            if exact:
+                match = max(exact, key=lambda pair: belongs(pair[0], preferred))
+                if compare_quality(best[1], match[1]) != 1:
+                    return match
+        return best
 
     def filtered(self, info):
         return not info.get("video") and (
@@ -366,13 +392,15 @@ class Archive:
         if os.name == "nt" and len(str(base)) > 245:
             raise Error("Select a shorter Instagram output path.")
         row, _ = choose(item)
-        existing, previous = self.existing(identity, base)
+        existing, previous = self.existing(identity, base, row)
         if existing and not needs_upgrade(row, previous):
             if self.filtered(previous):
                 self.skipped += 1
                 return
             verified = previous
-            dest = base.with_suffix(existing.suffix)
+            dest = existing if belongs(existing, base) else destination(
+                base, existing.suffix, existing, previous
+            )
             if dest != existing and (not dest.exists() or not dest.samefile(existing)):
                 # A higher quality copy may have superseded this album's link.
                 with NamedTemporaryFile(dir=folder, delete=False) as copy:
@@ -471,7 +499,7 @@ class Archive:
                 tmp.write_text(
                     json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8"
                 )
-                os.replace(tmp, base.with_suffix(".json"))
+                os.replace(tmp, dest.with_suffix(".json"))
             finally:
                 tmp.unlink(missing_ok=True)
 
@@ -515,14 +543,11 @@ class Archive:
                 members = json.loads(cached[0])
                 for i, mid in enumerate(members, 1):
                     base = folder / f"{pid}_{i:02}_{mid}"
-                    file, info = self.existing("media:" + mid, base)
+                    file, info = self.existing("media:" + mid, base, local_only=True)
                     if (
                         not file
                         or self.filtered(info)
-                        or not base.with_suffix(file.suffix).is_file()
-                        or base.with_suffix(file.suffix).stat().st_size
-                        != file.stat().st_size
-                        or (self.sidecars and not base.with_suffix(".json").is_file())
+                        or (self.sidecars and not file.with_suffix(".json").is_file())
                     ):
                         break
                 else:
