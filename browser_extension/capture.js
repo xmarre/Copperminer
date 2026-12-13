@@ -199,7 +199,7 @@ function captureTagTarget(node, username) {
   return new Set(owners.map(user => user.pk)).size === 1 ? owners[0] : null;
 }
 
-function collectCapture(root, scope, route, accept) {
+function collectCapture(root, scope, route, accept, stats) {
   const stack = [{node: root, reel: null, storyContext: false}];
   let visited = 0;
   while (stack.length) {
@@ -221,8 +221,10 @@ function collectCapture(root, scope, route, accept) {
       };
     }
     if (captureLooksLikeMedia(node)) {
+      stats.candidates++;
       const media = captureMedia(node, reel?.user);
       if (!media) continue;
+      stats.normalized++;
       let category = route.category, target = media.user;
       if (scope.kind === "Post") {
         if (media.code !== scope.value) continue;
@@ -308,6 +310,7 @@ class BrowserCapture {
     this.state = "ready";
     this.reason = "";
     this.records = new Map();
+    this.stats = {responses: 0, bodies: 0, roots: 0, candidates: 0, normalized: 0, bootstrap: 0};
     this.pending = new Map();
     this.tasks = new Set();
     this.user = null;
@@ -340,7 +343,11 @@ class BrowserCapture {
       const route = captureRoute(this, tab.url);
       if (!route || tab.incognito) return null;
       const identity = await this.identity(this.c);
-      return identity?.viewer === this.viewer ? {...identity, route} : null;
+      if (identity && identity.viewer !== this.viewer) {
+        void this.fail("account");
+        return null;
+      }
+      return identity ? {...identity, route} : null;
     } catch { return null; }
   }
 
@@ -398,7 +405,7 @@ class BrowserCapture {
   }
 
   onEvent(method, p) {
-    if (this.state !== "recording" || this.closed) return;
+    if (!["recording", "finishing"].includes(this.state) || this.closed) return;
     if (method === "Page.frameNavigated" && !p.frame.parentId) {
       this.generation++;
       this.pending.clear();
@@ -411,10 +418,13 @@ class BrowserCapture {
       this.pending.clear();
       this.route = captureRoute(this, p.url);
       if (!this.route) void this.fail("scope");
+    } else if (this.state !== "recording") {
+      return;
     } else if (method === "Network.responseReceived") {
       const r = p.response;
       if (!this.route || p.frameId !== this.frame || p.loaderId !== this.loader ||
           !["XHR", "Fetch"].includes(p.type) || !captureMetadataURL(r.url)) return;
+      this.stats.responses++;
       if (r.status === 401 || r.status === 403 || r.status === 429) {
         void this.fail("rejected"); return;
       }
@@ -455,9 +465,11 @@ class BrowserCapture {
           current.route.category !== record.route.category || current.route.key !== record.route.key ||
           record.generation !== this.generation || this.closed ||
           !["recording", "finishing"].includes(this.state)) return;
+      this.stats.bodies++;
       for (const root of captureParse(text)) {
+        this.stats.roots++;
         if (root?.status === "fail" || (Array.isArray(root?.errors) && root.errors.length)) continue;
-        collectCapture(root, this, record.route, record => this.accept(record));
+        collectCapture(root, this, record.route, record => this.accept(record), this.stats);
       }
       this.render(this);
     } catch (e) {
@@ -493,6 +505,7 @@ class BrowserCapture {
       if (this.closed || this.state !== "finishing") return;
       const identity = await this.verify();
       if (!identity) { await this.fail("account"); return; }
+      const generation = this.generation;
       // Also inspect structured bootstrap data from the currently loaded,
       // authorized document. This covers data delivered before attachment.
       const results = await chrome.scripting.executeScript({
@@ -518,14 +531,21 @@ class BrowserCapture {
         await this.fail("scope"); return;
       }
       for (const value of result.values) {
-        for (const root of captureParse(value)) collectCapture(root, this, route, entry => this.accept(entry));
+        for (const root of captureParse(value)) {
+          this.stats.bootstrap++;
+          collectCapture(root, this, route, entry => this.accept(entry), this.stats);
+        }
       }
       const final = await this.verify();
       if (!final || final.documentId !== identity.documentId) { await this.fail("account"); return; }
+      if (generation !== this.generation || route.category !== final.route.category ||
+          route.key !== final.route.key || identity.route.category !== route.category ||
+          identity.route.key !== route.key) { await this.fail("scope"); return; }
       if (this.closed || this.state !== "finishing") return;
       if (!this.records.size || !this.user) { await this.fail("empty"); return; }
       this.c.documentId = final.documentId;
-      const snapshot = {state: "finished", viewer: this.viewer, user: this.user, records: [...this.records.values()]};
+      const snapshot = {state: "finished", viewer: this.viewer, user: this.user,
+        records: [...this.records.values()], stats: {...this.stats}};
       await this.detach();
       if (this.closed || this.state !== "finishing") return;
       this.snapshot = snapshot;

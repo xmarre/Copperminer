@@ -371,7 +371,7 @@ async function captureCommand(c, request) {
       s.snapshot = null;
       return captureResult(result);
     }
-    return captureResult({state: s.state, reason: s.reason});
+    return captureResult({state: s.state, reason: s.reason, stats: {...s.stats}});
   } catch {
     return {error: "tab"};
   }

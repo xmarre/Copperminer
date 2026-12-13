@@ -207,6 +207,7 @@ class BrowserCaptureIntegration(unittest.TestCase):
                             self.assertEqual(files[0].read_bytes(), payload)
                             self.assertEqual(requests_seen, ["/api/graphql"])
                         self.assertTrue(any("Full collection coverage is not established" in s for s in logs))
+                        self.assertTrue(any("Capture diagnostics: responses=1, bodies=1, roots=1" in s for s in logs))
                         # Disconnect and close without leaving a debugger attached.
                         helper.locator("#disconnect").click()
                         self.assertEqual(worker.evaluate("leases.size"), 0)

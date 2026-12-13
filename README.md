@@ -181,7 +181,8 @@ representations, never request headers, cookies, or raw response bodies.
 Capture stops on account or target changes, and detaches when finished or
 cancelled. Do not open Chrome DevTools for the selected tab while capture is
 active. Captured albums are partial snapshots, not proof of complete profile
-history. Expired URLs require a new capture. The existing Chrome API mode
+history. The capture log reports response, parsed-body and media-candidate
+counts without exposing response values. Expired URLs require a new capture. The existing Chrome API mode
 remains available for compatible endpoints.
 
 ### Request pacing

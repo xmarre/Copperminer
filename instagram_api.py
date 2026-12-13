@@ -573,6 +573,13 @@ class Client:
                 check(self.stop)
                 result = command("capture/status", {})
                 new_state = result.get("state")
+                if new_state in ("finished", "failed"):
+                    stats = result.get("stats")
+                    fields = ("responses", "bodies", "roots", "bootstrap", "candidates", "normalized")
+                    if isinstance(stats, dict) and all(type(stats.get(key)) is int and
+                            0 <= stats[key] <= 10**9 for key in fields):
+                        self.log("Capture diagnostics: " + ", ".join(
+                            f"{key}={stats[key]}" for key in fields))
                 if new_state == "finished":
                     finished = True
                     return result
