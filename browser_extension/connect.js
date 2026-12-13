@@ -165,11 +165,25 @@ async function metadata(command) {
           /\.(?:cdninstagram\.com|fbcdn\.net)$/.test(url.hostname);
       } catch { return false; }
     }
+    const versions = new Map();
+    function addImage(value) {
+      if (!value || !imageURL(value.url)) return;
+      const image = {url: value.url};
+      for (const key of ["width", "height"]) {
+        if (Number.isSafeInteger(value[key]) && value[key] > 0) image[key] = value[key];
+      }
+      versions.set(image.url, image);
+    }
     for (const source of valid) {
       for (const key of ["profile_pic_url", "profile_pic_url_hd"]) {
         if (!user[key] && imageURL(source[key])) user[key] = source[key];
       }
+      addImage(source.hd_profile_pic_url_info);
+      if (Array.isArray(source.hd_profile_pic_versions)) {
+        for (const value of source.hd_profile_pic_versions) addImage(value);
+      }
     }
+    if (versions.size) user.hd_profile_pic_versions = [...versions.values()];
     if (cookie("ds_user_id") !== command.viewer) return {error: "account"};
     return {status: 200, json: true, data: {source: "document", user}, retry_after: ""};
   }

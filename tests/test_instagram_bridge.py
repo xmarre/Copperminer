@@ -238,7 +238,6 @@ class BrowserIntegration(unittest.TestCase):
         calls = []
         redirect_metadata = False
         bootstrap_id = "9"
-        profile_following = True
         with tempfile.TemporaryDirectory() as profile, sync_playwright() as pw:
             context = pw.chromium.launch_persistent_context(
                 profile, channel="chromium", headless=True,
@@ -258,7 +257,7 @@ class BrowserIntegration(unittest.TestCase):
                             ["OtherProfile", [], {"id": "57"}, 1],
                         ], "result": {"xig_user_by_username": {
                             "pk": "57", "username": "example", "is_private": True,
-                            "friendship_status": {"following": profile_following},
+                            "friendship_status": {"following": True},
                             "profile_pic_url": "https://test.cdninstagram.com/avatar.jpg",
                             "unrelated_token": "must-not-export"
                         }} if path == "/example/" else {}})
@@ -353,9 +352,12 @@ class BrowserIntegration(unittest.TestCase):
                         def cdn_request(session, method, url, **kwargs):
                             self.assertEqual(url, "https://test.cdninstagram.com/photo.jpg")
                             self.assertFalse(session.cookies)
-                            return Mock(status_code=200,
-                                        headers={"Content-Length": str(len(payload))},
-                                        iter_content=lambda _: iter([payload]))
+                            response = requests.Response()
+                            response.status_code = 200
+                            response.headers["Content-Length"] = str(len(payload))
+                            response._content = payload
+                            response._content_consumed = True
+                            return response
 
                         selected = [("Posts", "ig:Posts:", [])]
                         with tempfile.TemporaryDirectory() as output, patch.object(
@@ -375,6 +377,43 @@ class BrowserIntegration(unittest.TestCase):
                             self.assertNotIn("unrelated_token", json.dumps(tree))
                             self.assertIn("/api/v1/feed/user/57/", [p for p, _, _ in calls])
                             self.assertNotIn("/api/v1/users/web_profile_info/", [p for p, _, _ in calls])
+                        # Verify the serialized profile is restricted to the
+                        # required fields, and a private profile whose following
+                        # flag becomes false cannot start a metadata request.
+                        def read_profile():
+                            with archive.job(bridge.SOURCE, logs.append, stop, False) as c:
+                                return c.profile("example")
+                        future = pool.submit(read_profile)
+                        deadline = time.monotonic() + 15
+                        while not future.done() and time.monotonic() < deadline:
+                            helper.wait_for_timeout(50)
+                        self.assertEqual(future.result(timeout=1), {
+                            "pk": "57", "username": "example", "is_private": True,
+                            "followed_by_viewer": True,
+                            "profile_pic_url": "https://test.cdninstagram.com/avatar.jpg",
+                        })
+                        # Change only the synthetic fixture's authorization flag.
+                        # No real Instagram page or account is modified.
+                        tab.evaluate("""() => {
+                            const script = document.querySelector('script[type="application/json"]');
+                            const data = JSON.parse(script.textContent);
+                            data.result.xig_user_by_username.friendship_status.following = false;
+                            script.textContent = JSON.stringify(data);
+                        }""")
+                        count = len(calls)
+                        future = pool.submit(read_profile)
+                        deadline = time.monotonic() + 15
+                        while not future.done() and time.monotonic() < deadline:
+                            helper.wait_for_timeout(50)
+                        with self.assertRaisesRegex(api.Intervention, "does not establish access"):
+                            future.result(timeout=1)
+                        self.assertEqual(len(calls), count)
+                        tab.evaluate("""() => {
+                            const script = document.querySelector('script[type="application/json"]');
+                            const data = JSON.parse(script.textContent);
+                            data.result.xig_user_by_username.friendship_status.following = true;
+                            script.textContent = JSON.stringify(data);
+                        }""")
                         # New client uses the same browser connection without
                         # sending a new pairing code or exporting cookies.
                         def stories():
