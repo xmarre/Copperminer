@@ -24,12 +24,12 @@ function captureSameName(a, b) {
 }
 
 function captureURL(value) {
-  if (typeof value !== "string" || value.length > 16384) return null;
+  if (typeof value !== "string" || value.length > 16384 || /[\s\x00-\x1f]/.test(value)) return null;
   try {
     const u = new URL(value);
     return u.protocol === "https:" && !u.username && !u.password &&
       (!u.port || u.port === "443") &&
-      /\.(?:cdninstagram\.com|fbcdn\.net)$/.test(u.hostname) ? u.href : null;
+      /\.(?:cdninstagram\.com|fbcdn\.net)$/.test(u.hostname) ? value : null;
   } catch { return null; }
 }
 
@@ -95,7 +95,12 @@ function captureCandidates(rows) {
     if (!url) continue;
     const v = {url};
     for (const k of ["width", "height", "config_width", "config_height", "type", "bitrate",
-      "bandwidth", "FBContentLength", "fps", "frame_rate", "frameRate"]) {
+      "bandwidth", "FBContentLength"]) {
+      const n = row[k];
+      if (Number.isSafeInteger(n) && n >= 0) v[k] = n;
+      else if (typeof n === "string" && /^[0-9]{1,15}$/.test(n)) v[k] = Number(n);
+    }
+    for (const k of ["fps", "frame_rate", "frameRate"]) {
       const n = row[k];
       if ((typeof n === "number" && Number.isFinite(n) && n >= 0) ||
           (typeof n === "string" && /^[0-9]+(?:[./][0-9]+)?$/.test(n) && n.length < 24)) v[k] = n;
@@ -539,9 +544,24 @@ class BrowserCapture {
     const port = this.port;
     this.port = null;
     if (port) {
-      // Disconnect releases the service worker's debugger lease even
-      // if attachment is still in flight.
-      try { port.disconnect(); } catch {}
+      // Wait for the worker's detach acknowledgement. If the connection
+      // disappears first, its disconnect handler releases the lease.
+      await new Promise(resolve => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timeout);
+          try { port.onMessage.removeListener(listener); } catch {}
+          try { port.disconnect(); } catch {}
+          resolve();
+        };
+        const listener = msg => { if (msg.type === "detached") finish(); };
+        const timeout = setTimeout(finish, 3000);
+        port.onMessage.addListener(listener);
+        port.onDisconnect.addListener(finish);
+        try { port.postMessage({type: "detach"}); } catch { finish(); }
+      });
     }
   }
 

@@ -49,7 +49,7 @@ def discover_capture(c, url, kind, value, detail):
         author = owner(item)
         if category == "Tagged" and record.get("tagged_target") != uid:
             raise Error("Captured tagged post has no matching target.")
-        if category != "Tagged" and pk(author) != uid:
+        if category != "Tagged" and (pk(author) != uid or author["username"].lower() != name.lower()):
             raise Error("Captured media belongs to a different account.")
         if kind == "Post" and (item.get("code") != value or category not in ("Posts", "Reels")):
             raise Error("Captured post does not match the requested post.")
