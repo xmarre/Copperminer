@@ -30,12 +30,22 @@ def merge_candidates(old, new):
 
 
 def merge_media(old, new):
-    if pk(old) != pk(new) or old.get("user") != new.get("user") and (
-            pk(old["user"]) != pk(new["user"]) or
-            old["user"]["username"].lower() != new["user"]["username"].lower()):
+    if (pk(old) != pk(new) or pk(old["user"]) != pk(new["user"])
+            or old["user"]["username"].lower() != new["user"]["username"].lower()
+            or (old.get("code") and new.get("code") and old["code"] != new["code"])):
         raise Error("Conflicting captured media identity.")
+
+    def reconcile():
+        if new.get("_capture_detail") and not old.get("_capture_detail"):
+            return new
+        if old.get("_capture_detail") and not new.get("_capture_detail"):
+            return old
+        if old.get("_capture_detail") and new.get("_capture_detail"):
+            raise Error("Conflicting detail media metadata.")
+        return dict(old, _capture_incomplete=True)
+
     if old.get("media_type") != new.get("media_type"):
-        raise Error("Conflicting captured media type.")
+        return reconcile()
     if new.get("_capture_incomplete") is True and old.get("_capture_incomplete") is not True:
         return old
     if old.get("_capture_incomplete") is True and new.get("_capture_incomplete") is not True:
@@ -43,13 +53,15 @@ def merge_media(old, new):
         result.pop("_capture_incomplete", None)
         return result
     result = {**old, **new}
+    if old.get("has_audio") is True or new.get("has_audio") is True:
+        result["has_audio"] = True
     if old.get("_capture_detail") or new.get("_capture_detail"):
         result["_capture_detail"] = True
     if old.get("media_type") == 8:
         a, b = old.get("carousel_media"), new.get("carousel_media")
         if a and b:
             if [pk(x) for x in a] != [pk(x) for x in b]:
-                raise Error("Conflicting captured carousel membership.")
+                return reconcile()
             result["carousel_media"] = [merge_media(x, y) for x, y in zip(a, b)]
         elif a:
             result["carousel_media"] = a

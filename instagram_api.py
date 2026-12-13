@@ -622,7 +622,8 @@ class Client:
                     messages = {
                         "scope": "The selected tab left the capture target.",
                         "account": "Chrome account identity changed or could not be verified.",
-                        "limit": "Capture reached its memory limit. Capture a smaller batch.",
+                        "limit": "Capture reached its response or memory limit.",
+                        "conflict": "Instagram returned conflicting detail metadata. Capture stopped.",
                         "debugger": "Chrome could not keep the capture connection. Close DevTools for that tab and reconnect.",
                         "empty": "No supported media metadata was captured from the target.",
                         "navigation": "Instagram did not finish loading the requested page. Check the selected tab.",
@@ -652,6 +653,7 @@ class Client:
                     self.stop.wait(0.7)
                 else:
                     time.sleep(0.7)
+            self.log("Browser capture stopped after a period without progress.")
             raise PacingCancelled("Browser capture stopped after a period without progress.")
         except PacingCancelled:
             try:

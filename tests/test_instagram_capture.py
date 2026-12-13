@@ -93,6 +93,14 @@ class CapturePlan(unittest.TestCase):
         self.assertEqual(row["codec"], "hevc")
         self.assertEqual(index.counts()["Posts:"], 5200)
 
+    def test_detail_type_resolves_grid_conflict(self):
+        old = photo(11)
+        detail = {"pk": "11", "code": "B11", "media_type": 8, "user": USER,
+                  "carousel_media": [photo(12), photo(13)], "_capture_detail": True}
+        self.assertEqual(merge_media(old, detail), detail)
+        self.assertEqual(merge_media(detail, old), detail)
+        self.assertTrue(merge_media(old, dict(detail, _capture_detail=False))["_capture_incomplete"])
+
     def test_targeted_refresh_rejects_mismatched_identity(self):
         post = photo(11)
         self.c.capture.return_value = snapshot([
@@ -395,6 +403,33 @@ class BrowserCaptureIntegration(unittest.TestCase):
                         captureMetadataURL('https://evil.example/graphql'),
                         capturePagination({data:{polaris_ordered_timeline_connection:{page_info:{has_next_page:true}}}}, {category:'Posts'})];
                 }"""), [2, True, True, False, True])
+
+                self.assertEqual(helper.evaluate("""async () => {
+                    const scope = new BrowserCapture({tab:1, automatic:true},
+                        {viewer:'9',params:{job:'a'.repeat(32),kind:'Profile',value:'example',detail:''}},
+                        async () => null, () => {});
+                    scope.state = 'recording';
+                    let drained = 0, batches = 0;
+                    const drain = setInterval(() => {
+                        const n = scope.drain().length;
+                        if (n) { drained += n; batches++; }
+                    }, 25);
+                    try {
+                        for (let i=1;i<=5200;i++) {
+                            const user = {pk:'57',username:'example'};
+                            await scope.accept({category:'Posts',key:'',target:user,item:{
+                                pk:String(i),user,media_type:1,caption:{text:'x'.repeat(2048)},
+                                image_versions2:{candidates:[{url:'https://test.cdninstagram.com/'+i+'.jpg'}]}
+                            }});
+                        }
+                        drained += scope.drain().length;
+                        const before = scope.observations;
+                        const generation = scope.generation++;
+                        await scope.accept({category:'Posts',key:'',target:{pk:'57',username:'example'},
+                            item:{pk:'99999',user:{pk:'57',username:'example'},media_type:1}},generation);
+                        return [drained, batches > 0, scope.stopReason, before === scope.observations];
+                    } finally {clearInterval(drain);}
+                }"""), [5200, True, "", True])
 
                 def wait_for(predicate, seconds=150):
                     deadline = time.monotonic() + seconds

@@ -216,10 +216,11 @@ function captureTagTarget(node, username) {
   return new Set(owners.map(user => user.pk)).size === 1 ? owners[0] : null;
 }
 
-function collectCapture(root, scope, route, accept, stats, acceptProfile) {
+async function collectCapture(root, scope, route, accept, stats, acceptProfile, generation) {
   const stack = [{node: root, reel: null, storyContext: false}];
   let visited = 0;
   while (stack.length) {
+    if (!scope.accepting(generation)) return;
     const {node, reel, storyContext} = stack.pop();
     if (!node || typeof node !== "object") continue;
     if (++visited > 250000) throw new Error("limit");
@@ -267,7 +268,7 @@ function collectCapture(root, scope, route, accept, stats, acceptProfile) {
           category = "Reels";
       }
       if (scope.kind === "Profile" && scope.detail === "avatar") continue;
-      accept({category, key: route.key, item: media, target,
+      await accept({category, key: route.key, item: media, target,
         ...(category === "Tagged" ? {tagged_target: target.pk} : {})});
       continue;
     }
@@ -392,8 +393,19 @@ function captureParse(text) {
 }
 
 function mergeCaptureMedia(old, fresh) {
-  if (old.media_type !== fresh.media_type || old.user.pk !== fresh.user.pk) return old;
+  if (old.user.pk !== fresh.user.pk || !captureSameName(old.user.username, fresh.user.username) ||
+      (old.code && fresh.code && old.code !== fresh.code)) throw new Error("conflict");
+  const reconcile = () => {
+    if (fresh._capture_detail && !old._capture_detail) return fresh;
+    if (old._capture_detail && !fresh._capture_detail) return old;
+    if (old._capture_detail && fresh._capture_detail) throw new Error("conflict");
+    // A grid cover can have incomplete or inconsistent media type/member
+    // information. Preserve its identity and require a detail acquisition.
+    return {...old, _capture_incomplete: true};
+  };
+  if (old.media_type !== fresh.media_type) return reconcile();
   const out = {...old, ...fresh};
+  if (old.has_audio === true || fresh.has_audio === true) out.has_audio = true;
   function candidates(a, b) {
     const values = new Map();
     for (const row of [...(a || []), ...(b || [])]) {
@@ -401,11 +413,13 @@ function mergeCaptureMedia(old, fresh) {
       const merged = {...prior, ...row};
       for (const key of ["is_hdr", "is_hdr_video", "has_gain_map", "has_audio"])
         if (prior[key] === true || row[key] === true) merged[key] = true;
-      for (const key of ["width", "height"])
-        if (prior[key] > (row[key] || 0)) merged[key] = prior[key];
+      if ((prior.width || 0) * (prior.height || 0) > (row.width || 0) * (row.height || 0)) {
+        merged.width = prior.width;
+        merged.height = prior.height;
+      }
       values.set(row.url, merged);
     }
-    return [...values.values()].slice(0, 128);
+    return [...values.values()];
   }
   if (old._capture_detail || fresh._capture_detail) out._capture_detail = true;
   if (fresh._capture_incomplete && !old._capture_incomplete) return old;
@@ -416,7 +430,7 @@ function mergeCaptureMedia(old, fresh) {
   if (old.media_type === 8) {
     if (!old.carousel_media || !fresh.carousel_media) return out;
     if (old.carousel_media.length !== fresh.carousel_media.length ||
-        old.carousel_media.some((v, i) => v.pk !== fresh.carousel_media[i].pk)) return old;
+        old.carousel_media.some((v, i) => v.pk !== fresh.carousel_media[i].pk)) return reconcile();
     out.carousel_media = old.carousel_media.map((v, i) => mergeCaptureMedia(v, fresh.carousel_media[i]));
   } else if (old.media_type === 1) {
     out.image_versions2 = {candidates: candidates(old.image_versions2?.candidates, fresh.image_versions2?.candidates)};
@@ -656,12 +670,15 @@ class BrowserCapture {
         const next = capturePagination(root, record.route);
         if (next !== null)
           this.pagination.set(record.route.category + ":" + record.route.key, next);
-        collectCapture(root, this, record.route, record => this.accept(record), this.stats,
-          (user, unavailable) => this.acceptProfile(user, unavailable));
+        await collectCapture(root, this, record.route,
+          entry => this.accept(entry, record.generation), this.stats,
+          (user, unavailable) => {
+            if (this.accepting(record.generation)) this.acceptProfile(user, unavailable);
+          }, record.generation);
       }
       this.render(this);
     } catch (e) {
-      if (e.message === "limit") void this.fail("limit");
+      if (e.message === "limit" || e.message === "conflict") void this.fail(e.message);
       // A completed body can be evicted by Chrome. It is not proof of an
       // empty collection; the snapshot is always explicitly partial.
     }
@@ -681,28 +698,39 @@ class BrowserCapture {
     if (unavailable) this.privateUnavailable = true;
   }
 
-  accept(record) {
-    if (this.closed || this.c.closed || this.stopReason || !["recording", "finishing"].includes(this.state)) return;
+  accepting(generation) {
+    return !this.closed && !this.c.closed && !this.stopReason &&
+      generation === this.generation && ["recording", "finishing"].includes(this.state);
+  }
+
+  async accept(record, generation = this.generation) {
+    if (!this.accepting(generation)) return;
     const {target, ...entry} = record;
     if (this.user && (this.user.pk !== target.pk || !captureSameName(this.user.username, target.username)))
       return;
     this.acceptProfile(target);
-    if (this.state === "failed" || this.state === "stopping") return;
     const key = entry.category + ":" + entry.key + ":" + entry.item.pk;
-    const previous = this.records.get(key);
-    if (previous) entry.item = mergeCaptureMedia(previous.item, entry.item);
     const size = value => new TextEncoder().encode(JSON.stringify(value)).length;
-    const bytes = size(entry);
-    const total = this.bytes - (previous ? size(previous) : 0) + bytes;
-    if (total > CAPTURE_MAX_SNAPSHOT || (!previous && this.records.size >= CAPTURE_MAX_ENTRIES)) {
-      // A single response can exceed the queue's bound. Do not silently
-      // discard it or continue scanning after this condition.
-      this.stopReason = "memory-limit";
-      return;
+    // The local poll drains bounded batches. Wait for room instead of
+    // treating a large collection or a burst of responses as a final cap.
+    const deadline = Date.now() + 20000;
+    while (this.accepting(generation)) {
+      const previous = this.records.get(key);
+      const candidate = previous ? {...entry, item: mergeCaptureMedia(previous.item, entry.item)} : entry;
+      const bytes = size(candidate);
+      const total = this.bytes - (previous ? size(previous) : 0) + bytes;
+      if (total <= CAPTURE_MAX_SNAPSHOT && (previous || this.records.size < CAPTURE_MAX_ENTRIES)) {
+        this.bytes = total;
+        this.records.set(key, candidate);
+        this.observations++;
+        return;
+      }
+      if (bytes > CAPTURE_MAX_SNAPSHOT || Date.now() >= deadline) {
+        this.stopReason = "memory-limit";
+        return;
+      }
+      await new Promise(resolve => setTimeout(resolve, 100));
     }
-    this.bytes = total;
-    this.records.set(key, entry);
-    this.observations++;
   }
 
 
@@ -723,6 +751,7 @@ class BrowserCapture {
   }
 
   async readBootstrap(identity) {
+    const generation = this.generation;
     const results = await chrome.scripting.executeScript({
       target: {tabId: this.target.tabId, documentIds: [identity.documentId]},
       func: () => {
@@ -746,17 +775,21 @@ class BrowserCapture {
         route.category !== identity.route.category || route.key !== identity.route.key) return null;
     const current = await this.verify();
     if (!current || current.documentId !== identity.documentId ||
-        current.route.category !== route.category || current.route.key !== route.key) return null;
+        current.route.category !== route.category || current.route.key !== route.key ||
+        generation !== this.generation) return null;
     for (const value of result.values) {
       for (const root of captureParse(value)) {
         this.stats.bootstrap++;
         if (captureRestriction(root)) { await this.fail("rejected"); return null; }
         if (root?.status === "fail" || (Array.isArray(root?.errors) && root.errors.length)) continue;
-        collectCapture(root, this, route, entry => this.accept(entry), this.stats,
-          (user, unavailable) => this.acceptProfile(user, unavailable));
+        await collectCapture(root, this, route,
+          entry => this.accept(entry, generation), this.stats,
+          (user, unavailable) => {
+            if (this.accepting(generation)) this.acceptProfile(user, unavailable);
+          }, generation);
       }
     }
-    return route;
+    return generation === this.generation ? route : null;
   }
 
   async navigate(url) {
@@ -946,7 +979,7 @@ class BrowserCapture {
         else await this.finish();
       }
     } catch (e) {
-      if (this.active()) await this.fail(["scope", "account", "limit", "navigation", "unavailable"].includes(e.message) ?
+      if (this.active()) await this.fail(["scope", "account", "limit", "conflict", "navigation", "unavailable"].includes(e.message) ?
         e.message : "debugger");
     }
   }
@@ -982,7 +1015,7 @@ class BrowserCapture {
       this.state = "finished";
       this.render(this);
     } catch (e) {
-      if (!this.closed) await this.fail(e.message === "limit" ? "limit" : "debugger");
+      if (!this.closed) await this.fail(["limit", "conflict"].includes(e.message) ? e.message : "debugger");
     }
   }
 
