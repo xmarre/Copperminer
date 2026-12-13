@@ -772,7 +772,7 @@ class Storage(unittest.TestCase):
 
     @unittest.skipUnless(media.ffmpeg(), "requires FFmpeg")
     def test_exact_source_does_not_displace_audio(self):
-        root = self.root / "archive"
+        root = (self.root / "archive").resolve()
         with closing(archive.database(root)) as db:
             instance = archive.Archive(self.c, db, root, {}, (0, 0), False, True)
             item = dict(photo(1), media_type=2, video_versions=[dict(url=CDN + "silent")])
