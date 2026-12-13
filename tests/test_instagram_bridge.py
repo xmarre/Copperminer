@@ -92,6 +92,7 @@ class Protocol(unittest.TestCase):
             ("https://other.test/", False), ("../accounts/current_user/", False),
             ("clips/user/", False), ("feed/reels_media/", True),
             ("accounts/current_user/", False), ("document/identity", True),
+            ("web/search/topsearch/", False), ("document/profile", True),
         ]:
             with self.subTest(path=path, post=post):
                 self.assertFalse(bridge.allowed(path, post))
@@ -99,6 +100,7 @@ class Protocol(unittest.TestCase):
                     self.b.request(path, post, {}, None)
         self.assertTrue(bridge.allowed("clips/user/", True))
         self.assertTrue(bridge.allowed("feed/reels_media/", False))
+        self.assertTrue(bridge.allowed("document/profile", False))
 
     def test_stale_extension_rejected_before_connection(self):
         self.assertEqual(self.send("/pair", {"protocol": 1}).status_code, 409)
@@ -135,7 +137,10 @@ class Client(unittest.TestCase):
         self.assertEqual(self.c.viewer, "9")
         self.assertFalse(self.c.web.cookies)
         self.assertFalse(self.c.files.cookies)
-        self.transport.request.return_value = (200, "", {"data": {"user": {"pk": "57", "username": "example"}}}, True)
+        self.transport.request.side_effect = [
+            (200, "", {"source": "document", "user": None, "reason": "different_page"}, True),
+            (200, "", {"data": {"user": {"pk": "57", "username": "example"}}}, True),
+        ]
         self.assertEqual(self.c.profile("example")["pk"], "57")
         self.transport.request.assert_called_with(
             "users/web_profile_info/", False, {"username": "example"}, None, "9"
@@ -148,6 +153,32 @@ class Client(unittest.TestCase):
         with self.assertRaises(api.Error):
             with self.c.request(api.WEB):
                 pass
+
+    def test_matching_private_document_profile(self):
+        self.c.validate()
+        user = {"pk": "57", "username": "example", "is_private": True, "followed_by_viewer": True}
+        self.transport.request.return_value = (200, "", {"source": "document", "user": user}, True)
+        self.assertEqual(self.c.profile("example"), user)
+        self.transport.request.assert_called_with(
+            "document/profile", False, {"username": "example"}, None, "9"
+        )
+        self.pacer.wait.assert_not_called()
+        for follow in (False, None):
+            user["followed_by_viewer"] = follow
+            with self.assertRaisesRegex(api.Intervention, "does not establish access"):
+                self.c.profile("example")
+        self.pacer.wait.assert_not_called()
+
+    def test_profile_unavailable_does_not_call_legacy_search(self):
+        self.c.validate()
+        self.transport.request.side_effect = [
+            (200, "", {"source": "document", "user": None, "reason": "no_profile_data"}, True),
+            (404, "", None, False),
+        ]
+        with self.assertRaisesRegex(api.Unavailable, "web_profile_info/.*HTTP 404.*exact target profile"):
+            self.c.profile("example")
+        self.assertEqual([call.args[0] for call in self.transport.request.call_args_list],
+                         ["document/identity", "document/profile", "users/web_profile_info/"])
 
     def test_identity_fails_closed(self):
         for data in ({"viewer": "9"}, {"source": "document", "viewer": "0"},
@@ -175,12 +206,12 @@ class Client(unittest.TestCase):
         self.c.validate()
         self.transport.request.return_value = (0, "", None, False)
         with self.assertRaisesRegex(api.Intervention, r"users/web_profile_info/.*redirect.*status.*hidden") as exc:
-            self.c.profile("example")
+            self.c.api("users/web_profile_info/", username="example")
         self.assertNotIn("401", str(exc.exception))
         self.pacer.record_response.assert_not_called()
         self.transport.request.return_value = (401, "", {"message": "login_required"}, True)
         with self.assertRaisesRegex(api.Intervention, r"users/web_profile_info/.*HTTP 401, JSON.*sign-in requirement"):
-            self.c.profile("example")
+            self.c.api("users/web_profile_info/", username="example")
         self.assertEqual(self.c.viewer, "9")
         self.transport.request.return_value = (403, "", {"message": "private"}, True)
         with self.assertRaisesRegex(api.Error, r"feed/user/<id>/.*HTTP 403") as exc:
@@ -217,14 +248,19 @@ class BrowserIntegration(unittest.TestCase):
                 def route(r):
                     from urllib.parse import urlsplit
                     path = urlsplit(r.request.url).path
-                    if path == "/":
+                    if path in ("/", "/example/"):
                         bootstrap = json.dumps({"define": [
                             ["PolarisViewer", [], {"id": bootstrap_id,
                               "data": {"id": bootstrap_id, "username": "viewer"}}, 270],
                             ["XIGSharedData", [], {"native": {"config": {"viewerId": bootstrap_id}}}, 271],
                             ["CurrentUserInitialData", [], {"IG_USER_EIMU": "123456"}, 272],
                             ["OtherProfile", [], {"id": "57"}, 1],
-                        ]})
+                        ], "result": {"xig_user_by_username": {
+                            "pk": "57", "username": "example", "is_private": True,
+                            "friendship_status": {"following": True},
+                            "profile_pic_url": "https://test.cdninstagram.com/avatar.jpg",
+                            "unrelated_token": "must-not-export"
+                        }} if path == "/example/" else {}})
                         r.fulfill(status=200, content_type="text/html",
                                   body="<html><title>Synthetic Instagram</title><body>Fixture"
                                        '<script type="application/json">' + bootstrap + "</script></body></html>")
@@ -235,10 +271,20 @@ class BrowserIntegration(unittest.TestCase):
                         # when the document is signed in.
                         r.fulfill(status=302, headers={"Location": api.WEB})
                         return
-                    elif path == "/api/v1/users/web_profile_info/":
-                        data = {"data": {"user": {"pk": "57", "username": "example"}}}
+                    elif path in ("/api/v1/users/web_profile_info/", "/web/search/topsearch/"):
+                        r.fulfill(status=404, content_type="text/html", body="Unavailable")
+                        return
                     elif path == "/api/v1/highlights/57/highlights_tray/":
                         data = {"tray": [{"id": "highlight:11", "title": "Travel"}]}
+                    elif path == "/api/v1/feed/user/57/":
+                        data = {"items": [{"pk": "111", "code": "Bv",
+                                           "media_type": 1,
+                                           "user": {"pk": "57", "username": "example"},
+                                           "image_versions2": {"candidates": [
+                                               {"url": "https://test.cdninstagram.com/photo.jpg",
+                                                "width": 64, "height": 64}
+                                           ]}}],
+                                "more_available": False}
                     elif path == "/api/v1/feed/reels_media/":
                         if redirect_metadata:
                             r.fulfill(status=302, headers={"Location": api.WEB})
@@ -255,7 +301,7 @@ class BrowserIntegration(unittest.TestCase):
                     {"name": "ds_user_id", "value": "9", "domain": ".instagram.com", "path": "/", "secure": True},
                 ])
                 tab = context.new_page()
-                tab.goto(api.WEB)
+                tab.goto(api.WEB + "example/")
                 worker = context.service_workers[0] if context.service_workers else context.wait_for_event("serviceworker")
                 extension_id = worker.url.split("/")[2]
                 helper = context.new_page()
@@ -291,6 +337,83 @@ class BrowserIntegration(unittest.TestCase):
                         self.assertTrue(status.startswith("Connected"), status)
                         self.assertEqual(tree["name"], "@example")
                         self.assertIn("ig:Stories:", tree["_instagram"]["albums"])
+                        self.assertEqual(tree["_instagram"]["user"], {"pk": "57", "username": "example"})
+                        self.assertNotIn("/api/v1/users/web_profile_info/", [p for p, _, _ in calls])
+                        self.assertNotIn("/web/search/topsearch/", [p for p, _, _ in calls])
+                        # Exercise the actual archive worker, including a fresh
+                        # document-based profile lookup at download time, a feed
+                        # request and a separate CDN transfer without cookies.
+                        import io
+                        from PIL import Image
+                        image = io.BytesIO()
+                        Image.new("RGB", (64, 64)).save(image, format="JPEG")
+                        payload = image.getvalue()
+
+                        def cdn_request(session, method, url, **kwargs):
+                            self.assertEqual(url, "https://test.cdninstagram.com/photo.jpg")
+                            self.assertFalse(session.cookies)
+                            response = requests.Response()
+                            response.status_code = 200
+                            response.headers["Content-Length"] = str(len(payload))
+                            response._content = payload
+                            response._content_consumed = True
+                            return response
+
+                        selected = [("Posts", "ig:Posts:", [])]
+                        with tempfile.TemporaryDirectory() as output, patch.object(
+                            api.PacedSession, "request", autospec=True, side_effect=cdn_request
+                        ):
+                            future = pool.submit(
+                                archive.download, api.WEB + "example/", selected, output,
+                                logs.append, tree["_instagram"], bridge.SOURCE,
+                            )
+                            deadline = time.monotonic() + 20
+                            while not future.done() and time.monotonic() < deadline:
+                                helper.wait_for_timeout(50)
+                            future.result(timeout=1)
+                            photos = list(Path(output).rglob("*.jpg"))
+                            self.assertEqual(len(photos), 1)
+                            self.assertEqual(photos[0].read_bytes(), payload)
+                            self.assertNotIn("unrelated_token", json.dumps(tree))
+                            self.assertIn("/api/v1/feed/user/57/", [p for p, _, _ in calls])
+                            self.assertNotIn("/api/v1/users/web_profile_info/", [p for p, _, _ in calls])
+                        # Verify the serialized profile is restricted to the
+                        # required fields, and a private profile whose following
+                        # flag becomes false cannot start a metadata request.
+                        def read_profile():
+                            with archive.job(bridge.SOURCE, logs.append, stop, False) as c:
+                                return c.profile("example")
+                        future = pool.submit(read_profile)
+                        deadline = time.monotonic() + 15
+                        while not future.done() and time.monotonic() < deadline:
+                            helper.wait_for_timeout(50)
+                        self.assertEqual(future.result(timeout=1), {
+                            "pk": "57", "username": "example", "is_private": True,
+                            "followed_by_viewer": True,
+                            "profile_pic_url": "https://test.cdninstagram.com/avatar.jpg",
+                        })
+                        # Change only the synthetic fixture's authorization flag.
+                        # No real Instagram page or account is modified.
+                        tab.evaluate("""() => {
+                            const script = document.querySelector('script[type="application/json"]');
+                            const data = JSON.parse(script.textContent);
+                            data.result.xig_user_by_username.friendship_status.following = false;
+                            script.textContent = JSON.stringify(data);
+                        }""")
+                        count = len(calls)
+                        future = pool.submit(read_profile)
+                        deadline = time.monotonic() + 15
+                        while not future.done() and time.monotonic() < deadline:
+                            helper.wait_for_timeout(50)
+                        with self.assertRaisesRegex(api.Intervention, "does not establish access"):
+                            future.result(timeout=1)
+                        self.assertEqual(len(calls), count)
+                        tab.evaluate("""() => {
+                            const script = document.querySelector('script[type="application/json"]');
+                            const data = JSON.parse(script.textContent);
+                            data.result.xig_user_by_username.friendship_status.following = true;
+                            script.textContent = JSON.stringify(data);
+                        }""")
                         # New client uses the same browser connection without
                         # sending a new pairing code or exporting cookies.
                         def stories():

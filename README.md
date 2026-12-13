@@ -238,6 +238,14 @@ included local extension once:
    rediscover after reconnecting. If using a share link, open it in Instagram
    first and paste the destination URL.
 
+For profile downloads, open the exact target Instagram profile in the selected
+tab before connecting. Copperminer first reads recognized profile metadata
+already present in that document. For a private profile this requires positive
+evidence of access from the document, or that it is your own profile. If the
+document does not contain matching metadata, Copperminer can try the profile API;
+it does not use the legacy search fallback in this mode. A rejected request
+does not establish that the account is signed out.
+
 The extension identifies the signed-in account from matching viewer metadata in
 the loaded Instagram document and its account identifier. It does not call the
 legacy account-validation API. If the identity cannot be established, the job
