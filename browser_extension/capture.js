@@ -122,10 +122,11 @@ function captureMedia(node, fallbackOwner = null, depth = 0) {
   const children = Array.isArray(node.carousel_media) ? node.carousel_media :
     Array.isArray(node.edge_sidecar_to_children?.edges) ?
       node.edge_sidecar_to_children.edges.map(e => e?.node) : null;
-  const type = node.media_type === 8 || children || node.__typename === "GraphSidecar" ? 8 :
-    node.media_type === 2 || node.is_video === true || node.__typename === "GraphVideo" ||
-      node.video_url || node.video_versions || node.video_dash_manifest ? 2 :
-    node.media_type === 1 || node.__typename === "GraphImage" || node.image_versions2 ||
+  const type = [1, 2, 8].includes(node.media_type) ? node.media_type :
+    children || node.__typename === "GraphSidecar" ? 8 :
+    node.is_video === true || node.__typename === "GraphVideo" ||
+      node.video_url || node.video_versions?.length || node.video_dash_manifest ? 2 :
+    node.__typename === "GraphImage" || node.image_versions2 ||
       node.display_url || node.display_resources ? 1 : null;
   if (!type) return null;
   const item = {pk: pk || id, user, media_type: type};
@@ -238,7 +239,8 @@ function collectCapture(root, scope, route, accept) {
         if (category === "Posts" && !scope.detail && media.product_type === "clips")
           category = "Reels";
       }
-      accept({category, key: route.key, item: media, target});
+      accept({category, key: route.key, item: media, target,
+        ...(category === "Tagged" ? {tagged_target: target.pk} : {})});
       continue;
     }
     for (const [key, child] of Object.entries(node)) {
@@ -330,9 +332,10 @@ class BrowserCapture {
   async verify() {
     try {
       const tab = await chrome.tabs.get(this.target.tabId);
-      if (!captureRoute(this, tab.url) || tab.incognito) return null;
+      const route = captureRoute(this, tab.url);
+      if (!route || tab.incognito) return null;
       const identity = await this.identity(this.c);
-      return identity?.viewer === this.viewer ? identity : null;
+      return identity?.viewer === this.viewer ? {...identity, route} : null;
     } catch { return null; }
   }
 
@@ -345,7 +348,26 @@ class BrowserCapture {
       if (this.closed || this.state !== "ready") return;
       chrome.debugger.onEvent.addListener(this.event);
       chrome.debugger.onDetach.addListener(this.detached);
-      this.attachPromise = chrome.debugger.attach(this.target, "1.3");
+      this.port = chrome.runtime.connect({name: "copperminer-capture"});
+      this.attachPromise = new Promise((resolve, reject) => {
+        const port = this.port;
+        const timeout = setTimeout(() => reject(new Error("debugger")), 10000);
+        const listener = msg => {
+          if (msg.type !== "attached" && msg.type !== "failed") return;
+          clearTimeout(timeout);
+          port.onMessage.removeListener(listener);
+          if (msg.type === "attached") resolve();
+          else reject(new Error("debugger"));
+        };
+        port.onMessage.addListener(listener);
+        port.onDisconnect.addListener(() => {
+          clearTimeout(timeout);
+          reject(new Error("debugger"));
+          if (["recording", "finishing"].includes(this.state) && this.port === port)
+            void this.fail("debugger");
+        });
+        port.postMessage({type: "attach", tabId: this.target.tabId});
+      });
       await this.attachPromise;
       this.attached = true;
       if (this.closed || this.state !== "ready") { await this.detach(); return; }
@@ -412,7 +434,8 @@ class BrowserCapture {
     try {
       const identity = await this.verify();
       if (!identity || this.closed || !["recording", "finishing"].includes(this.state) ||
-          record.generation !== this.generation) return;
+          record.generation !== this.generation || identity.route.category !== record.route.category ||
+          identity.route.key !== record.route.key) return;
       const body = await chrome.debugger.sendCommand(this.target, "Network.getResponseBody", {requestId: id});
       if (this.closed || !["recording", "finishing"].includes(this.state) ||
           record.generation !== this.generation) return;
@@ -424,6 +447,7 @@ class BrowserCapture {
       // Never retain an unfiltered response body.
       const current = await this.verify();
       if (!current || identity.documentId !== current.documentId ||
+          current.route.category !== record.route.category || current.route.key !== record.route.key ||
           record.generation !== this.generation || this.closed ||
           !["recording", "finishing"].includes(this.state)) return;
       for (const root of captureParse(text)) {
@@ -496,9 +520,11 @@ class BrowserCapture {
       if (this.closed || this.state !== "finishing") return;
       if (!this.records.size || !this.user) { await this.fail("empty"); return; }
       this.c.documentId = final.documentId;
-      this.snapshot = {state: "finished", viewer: this.viewer, user: this.user, records: [...this.records.values()]};
-      this.state = "finished";
+      const snapshot = {state: "finished", viewer: this.viewer, user: this.user, records: [...this.records.values()]};
       await this.detach();
+      if (this.closed || this.state !== "finishing") return;
+      this.snapshot = snapshot;
+      this.state = "finished";
       this.render(this);
     } catch (e) {
       if (!this.closed) await this.fail(e.message === "limit" ? "limit" : "debugger");
@@ -509,9 +535,13 @@ class BrowserCapture {
     chrome.debugger.onEvent.removeListener(this.event);
     chrome.debugger.onDetach.removeListener(this.detached);
     this.pending.clear();
-    if (this.attached) {
-      this.attached = false;
-      try { await chrome.debugger.detach(this.target); } catch {}
+    this.attached = false;
+    const port = this.port;
+    this.port = null;
+    if (port) {
+      // Disconnect releases the service worker's debugger lease even
+      // if attachment is still in flight.
+      try { port.disconnect(); } catch {}
     }
   }
 

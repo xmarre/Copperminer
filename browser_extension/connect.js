@@ -250,6 +250,7 @@ async function pump(c) {
           result.error ? "request failed" :
           request.path === "document/identity" ? "account identified locally" :
           request.path === "document/profile" ? (result.data?.user ? "profile identified locally" : "no matching profile metadata") :
+          request.path.startsWith("capture/") ? "capture " + (result.data?.state || "unavailable") :
           "HTTP " + result.status + (result.json ? " (JSON)" : " (non-JSON)");
         status("Connected. Last Instagram request: " + operation + " — " + outcome);
         if (result.error) throw new Error("Instagram request failed");
@@ -330,7 +331,7 @@ function renderCapture(s) {
   $("capture").hidden = !s;
   if (!s) return;
   const messages = {
-    ready: "Ready to capture the selected target. Click Start capture.",
+    ready: "Ready to capture " + s.kind + " " + s.value + ". Click Start capture.",
     recording: "Recording. Reload the target page and browse its media. Captured entries: " + s.records.size,
     finishing: "Finishing capture...",
     finished: "Captured " + s.records.size + " entries. Select albums in Copperminer.",

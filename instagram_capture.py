@@ -41,11 +41,14 @@ def discover_capture(c, url, kind, value, detail):
         if not isinstance(record, dict):
             raise Error("Invalid capture record.")
         category, key, item = record.get("category"), record.get("key", ""), record.get("item")
-        if category not in CATEGORIES or not isinstance(key, str) or not isinstance(item, dict):
+        if category not in CATEGORIES[:-1] or not isinstance(key, str) or not isinstance(item, dict):
             raise Error("Invalid capture collection.")
-        if key and (category != "Highlights" or not re.fullmatch(r"[0-9]{1,30}", key)):
+        if ((category == "Highlights" and not re.fullmatch(r"[0-9]{1,30}", key))
+                or (category != "Highlights" and key)):
             raise Error("Invalid capture collection identifier.")
         author = owner(item)
+        if category == "Tagged" and record.get("tagged_target") != uid:
+            raise Error("Captured tagged post has no matching target.")
         if category != "Tagged" and pk(author) != uid:
             raise Error("Captured media belongs to a different account.")
         if kind == "Post" and (item.get("code") != value or category not in ("Posts", "Reels")):
