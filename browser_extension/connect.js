@@ -36,7 +36,8 @@ async function metadata(command) {
   const getPath = /^(?:accounts\/current_user\/|users\/web_profile_info\/|web\/search\/topsearch\/|users\/[0-9]+\/info\/|media\/[0-9]+\/info\/|feed\/user\/[0-9]+\/|usertags\/[0-9]+\/feed\/|highlights\/[0-9]+\/highlights_tray\/|feed\/reels_media\/)$/;
   if (location.origin !== "https://www.instagram.com" ||
       /\/(?:accounts\/login|challenge|checkpoint|two_factor)(?:\/|$)/.test(location.pathname) ||
-      !(command.post ? command.path === "clips/user/" : getPath.test(command.path))) {
+      !(command.post ? command.path === "clips/user/" :
+        command.path === "document/identity" || getPath.test(command.path))) {
     return {error: "tab"};
   }
   const cookie = name => {
@@ -45,7 +46,59 @@ async function metadata(command) {
     return value ? value.slice(prefix.length) : "";
   };
   const current = cookie("ds_user_id");
-  if (command.viewer && current && current !== command.viewer) return {error: "account"};
+  // Read only the account identity from the already loaded first-party
+  // bootstrap. A cookie alone can be stale; a target profile's ID is not
+  // proof of the viewer. Never send the document or any session tokens.
+  if (command.path === "document/identity") {
+    if (!/^[1-9][0-9]{0,29}$/.test(current) ||
+        document.querySelector('input[type="password"]')) {
+      return {error: "identity"};
+    }
+    const ids = new Set();
+    function add(value) {
+      // Numeric JSON values outside the safe integer range cannot be
+      // compared exactly with the cookie.
+      if (typeof value === "number" && !Number.isSafeInteger(value)) return;
+      if (typeof value !== "string" && typeof value !== "number") return;
+      const id = String(value);
+      if (/^[1-9][0-9]{0,29}$/.test(id)) ids.add(id);
+    }
+    function inspect(root) {
+      const stack = [root];
+      while (stack.length) {
+        const node = stack.pop();
+        if (!node || typeof node !== "object") continue;
+        if (Array.isArray(node)) {
+          if (node[0] === "CurrentUserInitialData" && node[2] &&
+              typeof node[2] === "object") {
+            add(node[2].IG_USER_EIMU);
+            add(node[2].IG_USER_ID);
+          }
+          if (node[0] === "XIGSharedData" && node[2] &&
+              typeof node[2] === "object") {
+            const native = node[2].native;
+            if (native && typeof native === "object") add(native.config?.viewerId);
+          }
+          for (const child of node) if (child && typeof child === "object") stack.push(child);
+        } else {
+          for (const child of Object.values(node)) if (child && typeof child === "object") stack.push(child);
+        }
+      }
+    }
+    // Instagram's structured application/json bootloader modules are
+    // scoped to this document. Do not search arbitrary rendered user IDs.
+    for (const script of document.querySelectorAll('script[type="application/json"]')) {
+      const text = script.textContent || "";
+      if (text.length > 12 * 1024 * 1024 ||
+          !(text.includes('"CurrentUserInitialData"') || text.includes('"XIGSharedData"'))) continue;
+      try { inspect(JSON.parse(text)); } catch {}
+    }
+    if (ids.size !== 1 || !ids.has(current)) return {error: "identity"};
+    return {status: 200, json: true, data: {source: "document", viewer: current}, retry_after: ""};
+  }
+  // The identity probe pins the account as well as the browser document.
+  // Losing the identity cookie must stop requests, not relax the check.
+  if (!command.viewer || current !== command.viewer) return {error: "account"};
   const url = new URL(command.path === "web/search/topsearch/" ?
     "/" + command.path : "/api/v1/" + command.path, location.origin);
   const params = new URLSearchParams(command.params);
@@ -103,7 +156,9 @@ async function pump(c) {
         await local(c, "/result", {id: request.id, ...result});
         const operation = request.path.replace(/[0-9]+/g, "<id>");
         const outcome = result.redirect ? "redirect (status hidden)" :
-          result.error ? "request failed" : "HTTP " + result.status + (result.json ? " (JSON)" : " (non-JSON)");
+          result.error ? "request failed" :
+          request.path === "document/identity" ? "account identified locally" :
+          "HTTP " + result.status + (result.json ? " (JSON)" : " (non-JSON)");
         status("Connected. Last Instagram request: " + operation + " — " + outcome);
         if (result.error) throw new Error("Instagram request failed");
       }

@@ -37,7 +37,9 @@ def check(stop):
 
 
 def allowed(path, post):
-    return path == "clips/user/" if post else bool(GET_PATH.fullmatch(path))
+    return path == "clips/user/" if post else (
+        path == "document/identity" or bool(GET_PATH.fullmatch(path))
+    )
 
 
 class Bridge:
@@ -152,7 +154,11 @@ class Bridge:
                 if result.get("error"):
                     messages = {
                         "tab": "Selected Instagram document unavailable or changed.",
-                        "account": "Selected Instagram account changed.",
+                        "account": "Selected Instagram account changed or is no longer identifiable.",
+                        "identity": (
+                            "No matching signed-in account identity in the loaded document. "
+                            "Reload the Instagram tab and the unpacked extension, then reconnect."
+                        ),
                         "fetch": "Browser could not complete the Instagram request.",
                         "size": "Instagram response exceeds the browser transport limit.",
                     }

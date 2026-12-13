@@ -341,13 +341,25 @@ class Client:
 
     def validate(self):
         if self.bridge is not None:
-            self.log("Verifying Instagram account in the selected Chrome tab.")
-            data = self.api("accounts/current_user/", edit="true")
-            if not isinstance(data.get("user"), dict):
-                raise Intervention("Sign in to Instagram in the selected regular Chrome tab.")
-            self.viewer = pk(data["user"])
+            self.log("Checking the account identity in the selected Chrome document.")
+            try:
+                status, _, data, is_json = self.bridge.request(
+                    "document/identity", False, {}, self.stop, ""
+                )
+            except instagram_bridge.BridgeError as exc:
+                raise Intervention(f"Instagram browser identity: {exc}") from None
+            if (status != 200 or not is_json or not isinstance(data, dict)
+                    or data.get("source") != "document"
+                    or not isinstance(data.get("viewer"), str)
+                    or not re.fullmatch(r"[1-9][0-9]{0,29}", data["viewer"])):
+                raise Intervention(
+                    "Could not establish the signed-in account from the selected Chrome document. "
+                    "Reload the unpacked Copperminer extension and select an already signed-in Instagram tab."
+                )
+            self.viewer = data["viewer"]
             self.scope = hashlib.sha256(self.viewer.encode()).hexdigest()[:20]
-            self.log("Instagram account verified through regular Chrome.")
+            self.log("Instagram document account identified through regular Chrome. "
+                     "Instagram still decides access for each metadata request.")
             return
         if self.viewer:
             try:

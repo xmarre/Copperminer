@@ -238,8 +238,12 @@ included local extension once:
    rediscover after reconnecting. If using a share link, open it in Instagram
    first and paste the destination URL.
 
-The extension runs only the supported read-only metadata requests in the selected
-Instagram document. Session cookies stay inside Chrome; the app receives metadata
+The extension identifies the signed-in account from matching viewer metadata in
+the loaded Instagram document and its account identifier. It does not call the
+legacy account-validation API. If the identity cannot be established, the job
+stops. The extension runs only the supported read-only metadata requests in the
+selected Instagram document; Instagram must still authorize each request.
+Session credentials stay inside Chrome; the app receives metadata
 over an authenticated, loopback-only connection. No account password, cookie
 export, automated browser launch or additional login is required. CDN media
 transfers continue through Copperminer. Instagram can still reject or rate-limit
