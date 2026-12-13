@@ -4644,7 +4644,7 @@ class GalleryRipperApp(tb.Window):
         self.ig_sidecars = tk.BooleanVar(value=False)
         ttk.Label(ig, text="Instagram session").pack(side="left")
         mode = ttk.Combobox(ig, textvariable=self.ig_mode, width=23, state="readonly",
-                            values=("Public", "Existing Chrome session", "Browser login", "Firefox", "Chrome", "Edge", "Cookie file"))
+                            values=("Public", "Browser capture", "Existing Chrome session", "Browser login", "Firefox", "Chrome", "Edge", "Cookie file"))
         mode.pack(side="left", padx=5)
 
         def choose_cookies():
@@ -5584,17 +5584,18 @@ class GalleryRipperApp(tb.Window):
         folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "browser_extension")
         self.clipboard_clear()
         self.clipboard_append(folder)
-        self.ig_mode.set("Existing Chrome session")
+        self.ig_mode.set("Browser capture")
         messagebox.showinfo(
-            "Existing Chrome session",
+            "Browser capture",
             "In your regular Chrome profile:\n"
             "1. Open chrome://extensions and enable Developer mode.\n"
             "2. Choose Load unpacked and select the browser_extension folder.\n"
             "The folder path has been copied to your clipboard:\n" + folder + "\n\n"
-            "3. Open an Instagram tab where you are already signed in.\n"
-            "4. Start Discover Galleries, then click the Copperminer extension.\n"
-            "5. Select the Instagram tab and paste the connection code from the log.\n\n"
-            "Keep both browser tabs open. No new Instagram or Chrome sign-in is required."
+            "3. Open any signed-in Instagram tab. This tab will be used for downloads.\n"
+            "4. Start Discover Galleries, then open the Copperminer extension.\n"
+            "5. Select the tab, enable automatic navigation and paste the connection code.\n"
+            "6. Keep both tabs open. Enter subsequent profile URLs in Copperminer.\n\n"
+            "Chrome displays a debugging notice during capture. No per-profile confirmation is required."
         )
 
     def instagram_source(self, url):

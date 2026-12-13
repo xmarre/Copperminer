@@ -17,8 +17,9 @@ from request_pacing import PacingCancelled
 MAX_BODY = 24 * 1024 * 1024
 PAIR_TIMEOUT = 300
 REQUEST_TIMEOUT = 40
-PROTOCOL = 3
+PROTOCOL = 5
 SOURCE = "existing chrome session"
+CAPTURE_SOURCE = "browser capture"
 ORIGIN = re.compile(r"chrome-extension://[a-p]{32}\Z")
 # These are read-only metadata operations, including the POST-based clips feed.
 GET_PATH = re.compile(
@@ -39,7 +40,8 @@ def check(stop):
 
 def allowed(path, post):
     return path == "clips/user/" if post else (
-        path in ("document/identity", "document/profile") or bool(GET_PATH.fullmatch(path))
+        path in ("document/identity", "document/profile", "capture/prepare", "capture/status")
+        or bool(GET_PATH.fullmatch(path))
     )
 
 

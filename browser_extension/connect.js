@@ -50,6 +50,7 @@ async function metadata(command) {
   // bootstrap. A cookie alone can be stale; a target profile's ID is not
   // proof of the viewer. Never send the document or any session tokens.
   if (command.path === "document/identity") {
+    if (command.viewer && current !== command.viewer) return {error: "account"};
     if (!/^[1-9][0-9]{0,29}$/.test(current) ||
         document.querySelector('input[type="password"]')) {
       return {error: "identity"};
@@ -221,6 +222,23 @@ async function metadata(command) {
 }
 
 async function execute(c, request) {
+  // Automatic-mode jobs can start in a new document after the previous
+  // job or an ordinary page reload. Pin the account for the entire consent
+  // session, then pin each capture to its own document and loader.
+  if (c.automatic && request.path === "document/identity") {
+    try {
+      const current = await currentCaptureIdentity(c, c.viewer || "");
+      if (current?.changed) return {error: "account"};
+      if (!current) return {error: "identity"};
+      if (c.viewer && current.viewer !== c.viewer) return {error: "account"};
+      c.viewer = current.viewer;
+      c.documentId = current.documentId;
+      return captureResult({source: "document", viewer: c.viewer});
+    } catch { return {error: "tab"}; }
+  }
+  if (request.path === "capture/prepare" || request.path === "capture/status") {
+    return captureCommand(c, request);
+  }
   try {
     const target = c.documentId ? {tabId: c.tab, documentIds: [c.documentId]} :
       {tabId: c.tab, frameIds: [0]};
@@ -247,6 +265,7 @@ async function pump(c) {
           result.error ? "request failed" :
           request.path === "document/identity" ? "account identified locally" :
           request.path === "document/profile" ? (result.data?.user ? "profile identified locally" : "no matching profile metadata") :
+          request.path.startsWith("capture/") ? "capture " + (result.data?.state || "unavailable") :
           "HTTP " + result.status + (result.json ? " (JSON)" : " (non-JSON)");
         status("Connected. Last Instagram request: " + operation + " — " + outcome);
         if (result.error) throw new Error("Instagram request failed");
@@ -254,6 +273,7 @@ async function pump(c) {
     } catch {
       if (connection === c) {
         connection = null;
+        await disposeCapture(c);
         status("Connection ended. Start discovery again in Copperminer and enter the new code.");
         controls();
       }
@@ -265,6 +285,7 @@ async function pump(c) {
 
 function controls() {
   $("tab").disabled = !!connection;
+  $("automatic").disabled = !!connection;
   $("refresh").disabled = !!connection;
   $("code").disabled = !!connection;
   $("connect").disabled = !!connection || !$("tab").options.length;
@@ -283,9 +304,9 @@ $("form").addEventListener("submit", async event => {
   }
   $("connect").disabled = true;
   $("code").value = "";
-  const c = {base: "http://127.0.0.1:" + Number(match[1]), token: match[2], tab};
+  const c = {base: "http://127.0.0.1:" + Number(match[1]), token: match[2], tab, automatic: $("automatic").checked};
   try {
-    const paired = await local(c, "/pair", {protocol: 3});
+    const paired = await local(c, "/pair", {protocol: 5});
     c.token = paired.token;
     if (typeof c.token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(c.token)) throw new Error();
     connection = c;
@@ -302,7 +323,93 @@ $("disconnect").addEventListener("click", async () => {
   if (!c) return;
   connection = null;
   controls();
+  await disposeCapture(c);
   try { await local(c, "/disconnect", {}); } catch {}
   status("Disconnected. Start a new discovery to connect again.");
 });
 refreshTabs().catch(() => status("Cannot list Instagram tabs."));
+
+function captureResult(data) {
+  return {status: 200, json: true, data, retry_after: ""};
+}
+
+async function currentCaptureIdentity(c, expected = "") {
+  const results = await chrome.scripting.executeScript({
+    target: {tabId: c.tab, frameIds: [0]}, func: metadata,
+    args: [{path: "document/identity", post: false, params: {}, viewer: expected}],
+  });
+  const result = results[0];
+  if (results.length !== 1 || !result?.documentId) return null;
+  if (result.result?.error === "account") return {changed: true};
+  if (result.result?.status !== 200) return null;
+  return {viewer: result.result.data.viewer, documentId: result.documentId};
+}
+
+function renderCapture(s) {
+  $("capture").hidden = !s;
+  if (!s) return;
+  const messages = {
+    ready: "Ready to capture " + s.kind + " " + s.value + ". Click Start capture.",
+    recording: (s.automatic ? "Automatic capture running. " : "Recording. Browse the target. ") + "Captured entries: " + s.records.size,
+    finishing: "Finishing capture...",
+    finished: "Captured " + s.records.size + " entries. Select albums in Copperminer.",
+    failed: "Capture stopped. " + (s.reason || "Reconnect and start again."),
+  };
+  $("captureStatus").textContent = messages[s.state];
+  $("startCapture").hidden = s.automatic;
+  $("finishCapture").hidden = s.automatic;
+  $("startCapture").disabled = s.state !== "ready" || s.starting || s.automatic;
+  $("finishCapture").disabled = s.state !== "recording" || s.automatic;
+  $("cancelCapture").disabled = !["ready", "recording", "finishing"].includes(s.state);
+}
+
+async function disposeCapture(c) {
+  if (c?.capture) {
+    await c.capture.dispose();
+    c.capture = null;
+  }
+  if (!connection || connection === c) renderCapture(null);
+}
+
+async function captureCommand(c, request) {
+  try {
+    if (request.path === "capture/prepare") {
+      await disposeCapture(c);
+      const identity = await currentCaptureIdentity(c, request.viewer);
+      if (!identity || identity.viewer !== request.viewer ||
+          (c.automatic && c.viewer !== request.viewer)) return {error: "account"};
+      const s = new BrowserCapture(c, request, currentCaptureIdentity, renderCapture);
+      if (!s.automatic && !(await s.inScope())) return captureResult({state: "failed", reason: "scope"});
+      c.capture = s;
+      renderCapture(s);
+      if (s.automatic) void s.start();
+      return captureResult({state: "ready", automatic: s.automatic});
+    }
+    const s = c.capture;
+    if (!s || s.viewer !== request.viewer) return {error: "account"};
+    if (s.state === "finished") {
+      if (!s.snapshot) return {error: "tab"};
+      const result = s.snapshot;
+      s.snapshot = null;
+      return captureResult(result);
+    }
+    if (s.state === "failed") await s.detach();
+    return captureResult({state: s.state, reason: s.reason, stats: {...s.stats},
+      count: s.records.size, category: s.route?.category || ""});
+  } catch {
+    return {error: "tab"};
+  }
+}
+
+$("startCapture").addEventListener("click", async () => {
+  const s = connection?.capture;
+  if (s) await s.start();
+});
+$("finishCapture").addEventListener("click", async () => {
+  const s = connection?.capture;
+  if (s) await s.finish();
+});
+$("cancelCapture").addEventListener("click", async () => {
+  const s = connection?.capture;
+  if (s) await s.fail("cancelled");
+});

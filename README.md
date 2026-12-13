@@ -158,6 +158,42 @@ downloaded files are never removed or replaced.
 Pixel dimensions do not measure sharpness, compression artifacts, lighting or
 aesthetic quality. A separate manual review is still needed for curated datasets.
 
+### Instagram browser capture
+
+Use **Browser capture** when Instagram's metadata APIs are unavailable. This
+mode uses a signed-in regular Chrome tab to navigate requested targets and
+capture media metadata from ordinary site responses. It does not replay
+metadata requests. The existing quality-selection, HDR, validation and
+archive index code processes the captured representations.
+
+1. Reload the unpacked extension in `chrome://extensions` after updating.
+   Open any signed-in Instagram tab that Copperminer can use for navigation.
+2. Select **Browser capture**, enter a target URL and start discovery. Open
+   the extension, select the tab, enable automatic navigation, and enter
+   the connection code. Consent remains in effect until disconnection. Opening stories may mark them
+   as viewed.
+3. Copperminer opens and scrolls the requested profile automatically. It
+   visits its Reels and tagged tabs and follows story/highlight links
+   exposed on the profile. Select the resulting albums and download.
+4. For additional profiles, enter their URLs in Copperminer and discover
+   again. No manual capture buttons or new pairing are required while the
+   connection is active.
+
+If automatic navigation is not enabled at pairing, manual capture remains
+available for the exact target page. The selected tab and connection page
+must remain open. Chrome displays a debugging notice during capture and activates the selected
+Instagram tab so its ordinary page loading and scrolling can run.
+Capture stops on authentication rejection, rate limiting, target or account
+changes, or cancellation. Only matching media metadata is exported; cookies,
+headers and raw responses remain in Chrome.
+
+A stable visible page end is not proof of complete history. Captured albums
+remain partial snapshots. Stories and highlights not linked by the profile
+may require their own URLs. Expired media requires rediscovery. Capture has
+bounded navigation, response and memory limits; the captured entries are retained
+when the snapshot reaches its time or memory limit. The log reports scan outcomes
+and response/normalization counts. Live site compatibility is not guaranteed.
+
 ### Request pacing
 
 **Coppermine safety defaults:** Coppermine galleries always enforce a shared

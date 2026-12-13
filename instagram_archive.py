@@ -114,6 +114,9 @@ def check_access(c, user):
 def discover(url, log, stop=None, source="", polite=False):
     kind, value, detail = parse(url)
     with job("" if kind == "Direct" else source, log, stop, polite) as c:
+        if getattr(c, "capture_mode", False) is True:
+            from instagram_capture import discover_capture
+            return discover_capture(c, url, kind, value, detail)
         if kind == "Share":
             kind, value, detail = parse(c.share(url))
         if not c.viewer and (
@@ -479,6 +482,8 @@ class Archive:
                     previous=previous if previous and not self.filtered(previous) else None,
                 )
             except Expired:
+                if self.plan.get("capture"):
+                    raise Error("Captured media URL expired. Capture the target again in Chrome.") from None
                 self.c.log("Refreshing expired media URL.")
                 if category in ("Stories", "Highlights"):
                     reel = (
@@ -567,7 +572,9 @@ class Archive:
 
     def batches(self, category, key):
         p = self.plan
-        if category == "Direct":
+        if p.get("capture"):
+            yield p["captured"][category + ":" + key]
+        elif category == "Direct":
             url = p["value"]
             yield [dict(pk=str(int(digest(urlsplit(url).path), 16)), direct=url)]
         elif p["kind"] == "Post":
@@ -610,7 +617,8 @@ class Archive:
             if not post.get("code"):
                 raise Error("Missing public post code.")
             post = self.c.post(post["code"])
-        elif category in ("Posts", "Reels", "Tagged") and post.get("code"):
+        elif (not self.plan.get("capture")
+              and category in ("Posts", "Reels", "Tagged") and post.get("code")):
             # Some feed responses contain only the cover or a partial carousel.
             children = post.get("carousel_media") or [post]
             if (
@@ -650,7 +658,7 @@ class Archive:
         c, p = self.c, self.plan
         user = p.get("user")
         c.log("Instagram · " + (name or category))
-        sync = category == "Posts" and p["kind"] == "Profile"
+        sync = category == "Posts" and p["kind"] == "Profile" and not p.get("capture")
         prior = []
         if sync:
             scan = f"{c.scope}:{pk(user)}:{self.minimum}:{self.sidecars}"
@@ -744,7 +752,10 @@ def download(
         with job("" if plan["kind"] == "Direct" else source, log, stop, polite) as c:
             if c.scope != plan["scope"]:
                 raise Error("Instagram account changed. Discover again.")
-            if "user" in plan:
+            if plan.get("capture"):
+                if getattr(c, "capture_mode", False) is not True:
+                    raise Error("Select Browser capture to download captured media.")
+            elif "user" in plan:
                 current = c.profile(plan["user"]["username"])
                 if pk(current) != pk(plan["user"]):
                     raise Error("Instagram profile identity changed. Discover again.")
@@ -768,6 +779,10 @@ def download(
                     raise Error(
                         f"{failed} Instagram collections incomplete. Completed files retained."
                     )
+                if plan.get("capture"):
+                    log(f"Captured media processed. {archive.saved} saved, {archive.reused} reused, "
+                        f"{archive.skipped} filtered. Full collection coverage is not established.")
+                    return
                 if plan.get("incomplete"):
                     log("Selected albums processed. Profile discovery remains incomplete.")
                     return

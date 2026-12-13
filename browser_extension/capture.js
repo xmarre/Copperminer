@@ -1,0 +1,815 @@
+"use strict";
+
+// Explicit, tab-scoped capture. CDP is used only to read completed responses
+// delivered by the site during ordinary browser navigation. No request replay,
+// request modification, credential retrieval or persistent raw-body storage.
+const CAPTURE_MAX_BODY = 8 * 1024 * 1024;
+const CAPTURE_MAX_SNAPSHOT = 8 * 1024 * 1024;
+const CAPTURE_MAX_ENTRIES = 5000;
+
+function captureID(value) {
+  if (typeof value === "number" && !Number.isSafeInteger(value)) return null;
+  if (typeof value !== "string" && typeof value !== "number") return null;
+  const match = /^([1-9][0-9]{0,29})(?:_[0-9]{1,30})?$/.exec(String(value));
+  return match ? match[1] : null;
+}
+
+function captureUsername(value) {
+  return typeof value === "string" && /^[a-zA-Z0-9._]{1,30}$/.test(value) &&
+    value !== "." && value !== ".." ? value : null;
+}
+
+function captureSameName(a, b) {
+  return typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
+}
+
+function captureURL(value) {
+  if (typeof value !== "string" || value.length > 16384 || /[\s\x00-\x1f]/.test(value)) return null;
+  try {
+    const u = new URL(value);
+    return u.protocol === "https:" && !u.username && !u.password &&
+      (!u.port || u.port === "443") &&
+      /\.(?:cdninstagram\.com|fbcdn\.net)$/.test(u.hostname) ? value : null;
+  } catch { return null; }
+}
+
+function captureRoute(scope, value) {
+  let u;
+  try { u = new URL(value); } catch { return null; }
+  if (u.origin !== "https://www.instagram.com" || u.username || u.password) return null;
+  const p = u.pathname.split("/").filter(Boolean);
+  if (scope.kind === "Profile") {
+    if (!scope.detail && p.length === 3 && p[0] === "stories" &&
+        p[1] === "highlights" && scope.highlights?.has(p[2]))
+      return {category: "Highlights", key: p[2]};
+    if (p[0] === "stories" && p.length >= 2 && p.length <= 3 &&
+        !scope.detail && captureSameName(p[1], scope.value)) return {category: "Stories", key: ""};
+    if (!captureSameName(p[0], scope.value) || p.length > 2) return null;
+    const sub = p[1] || "posts";
+    if (!["posts", "reels", "tagged"].includes(sub) ||
+        (scope.detail && scope.detail !== sub)) return null;
+    return {category: {posts: "Posts", reels: "Reels", tagged: "Tagged"}[sub], key: ""};
+  }
+  if (scope.kind === "Stories") {
+    if (p[0] !== "stories" || !captureSameName(p[1], scope.value) || p.length > 3 ||
+        (scope.detail && p[2] !== scope.detail)) return null;
+    return {category: "Stories", key: ""};
+  }
+  if (scope.kind === "Highlights") {
+    return p.length === 3 && p[0] === "stories" && p[1] === "highlights" &&
+      p[2] === scope.value ? {category: "Highlights", key: scope.value} : null;
+  }
+  if (scope.kind === "Post") {
+    const offset = p.length === 3 ? 1 : 0;
+    return p.length === offset + 2 && ["p", "reel", "reels", "tv"].includes(p[offset]) &&
+      p[offset + 1] === scope.value ? {category: p[offset] === "p" ? "Posts" : "Reels", key: ""} : null;
+  }
+  return null;
+}
+
+function captureMetadataURL(value) {
+  try {
+    const u = new URL(value);
+    if (u.origin !== "https://www.instagram.com") return false;
+    return /^\/(?:api\/graphql(?:\/|$)|graphql\/query(?:\/|$)|api\/v1\/(?:feed\/|clips\/|highlights\/|usertags\/|media\/|users\/))/.test(u.pathname);
+  } catch { return false; }
+}
+
+function captureOwner(node) {
+  if (!node || typeof node !== "object") return null;
+  const pk = captureID(node.pk), id = captureID(node.id);
+  if (pk && id && pk !== id) return null;
+  const username = captureUsername(node.username);
+  if (!(pk || id) || !username) return null;
+  const result = {pk: pk || id, username};
+  for (const k of ["profile_pic_url", "profile_pic_url_hd"]) {
+    const url = captureURL(node[k]);
+    if (url) result[k] = url;
+  }
+  return result;
+}
+
+function captureCandidates(rows) {
+  if (!Array.isArray(rows)) return [];
+  const result = new Map();
+  for (const row of rows.slice(0, 128)) {
+    if (!row || typeof row !== "object") continue;
+    const url = captureURL(row.url || row.src);
+    if (!url) continue;
+    const v = {url};
+    for (const k of ["width", "height", "config_width", "config_height", "type", "bitrate",
+      "bandwidth", "FBContentLength"]) {
+      const n = row[k];
+      if (Number.isSafeInteger(n) && n >= 0) v[k] = n;
+      else if (typeof n === "string" && /^[0-9]{1,15}$/.test(n)) v[k] = Number(n);
+    }
+    for (const k of ["fps", "frame_rate", "frameRate"]) {
+      const n = row[k];
+      if ((typeof n === "number" && Number.isFinite(n) && n >= 0) ||
+          (typeof n === "string" && /^[0-9]+(?:[./][0-9]+)?$/.test(n) && n.length < 24)) v[k] = n;
+    }
+    for (const k of ["dynamic_range", "video_dynamic_range", "FBEncodingTag", "color_transfer",
+      "codecs", "codec", "quality"]) {
+      if (typeof row[k] === "string" && row[k].length <= 128) v[k] = row[k];
+    }
+    for (const k of ["is_hdr", "is_hdr_video", "has_gain_map", "is_preview", "has_audio"]) {
+      if (typeof row[k] === "boolean") v[k] = row[k];
+    }
+    result.set(url, v);
+  }
+  return [...result.values()];
+}
+
+function captureMedia(node, fallbackOwner = null, depth = 0) {
+  if (!node || typeof node !== "object" || depth > 1) return null;
+  const pk = captureID(node.pk), id = captureID(node.id);
+  if (pk && id && pk !== id) return null;
+  if (!(pk || id)) return null;
+  const user = captureOwner(node.user) || captureOwner(node.owner) || fallbackOwner;
+  if (!user) return null;
+  const children = Array.isArray(node.carousel_media) ? node.carousel_media :
+    Array.isArray(node.edge_sidecar_to_children?.edges) ?
+      node.edge_sidecar_to_children.edges.map(e => e?.node) : null;
+  const type = [1, 2, 8].includes(node.media_type) ? node.media_type :
+    children || node.__typename === "GraphSidecar" ? 8 :
+    node.is_video === true || node.__typename === "GraphVideo" ||
+      node.video_url || node.video_versions?.length || node.video_dash_manifest ? 2 :
+    node.__typename === "GraphImage" || node.image_versions2 ||
+      node.display_url || node.display_resources ? 1 : null;
+  if (!type) return null;
+  const item = {pk: pk || id, user, media_type: type};
+  const code = node.code || node.shortcode;
+  if (typeof code === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(code)) item.code = code;
+  if (typeof node.product_type === "string" && /^[a-z_]{1,32}$/.test(node.product_type))
+    item.product_type = node.product_type;
+  if (Number.isSafeInteger(node.taken_at) && node.taken_at >= 0) item.taken_at = node.taken_at;
+  else if (Number.isSafeInteger(node.taken_at_timestamp) && node.taken_at_timestamp >= 0)
+    item.taken_at = node.taken_at_timestamp;
+  for (const key of ["original_width", "original_height"]) {
+    if (Number.isSafeInteger(node[key]) && node[key] > 0) item[key] = node[key];
+  }
+  const caption = node.caption?.text ?? node.edge_media_to_caption?.edges?.[0]?.node?.text;
+  if (typeof caption === "string") item.caption = {text: caption.slice(0, 10000)};
+  if (typeof node.accessibility_caption === "string")
+    item.accessibility_caption = node.accessibility_caption.slice(0, 4000);
+  if (type === 8) {
+    if (!children || !children.length || children.length > 64 ||
+        (node.carousel_media_count != null && Number(node.carousel_media_count) !== children.length))
+      return null;
+    const parts = children.map(child => captureMedia(child, user, depth + 1));
+    if (parts.some(part => !part || part.media_type === 8 || part.user.pk !== user.pk) ||
+        new Set(parts.map(part => part.pk)).size !== parts.length) return null;
+    item.carousel_media = parts;
+    item.carousel_media_count = parts.length;
+    return item;
+  }
+  if (type === 2) {
+    item.video_versions = captureCandidates(node.video_versions);
+    const video = captureURL(node.video_url);
+    if (video) item.video_url = video;
+    const manifest = node.video_dash_manifest ?? node.dash_info?.video_dash_manifest;
+    if (typeof manifest === "string" && manifest.length <= 1024 * 1024)
+      item.video_dash_manifest = manifest;
+    if (typeof node.has_audio === "boolean") item.has_audio = node.has_audio;
+    if (!item.video_versions.length && !item.video_url && !item.video_dash_manifest) return null;
+  } else {
+    item.image_versions2 = {candidates: captureCandidates(node.image_versions2?.candidates)};
+    item.display_resources = captureCandidates(node.display_resources);
+    const photo = captureURL(node.display_url);
+    if (photo) item.display_url = photo;
+    if (!item.image_versions2.candidates.length && !item.display_resources.length && !item.display_url) return null;
+  }
+  return item;
+}
+
+// Do not treat arbitrary image URLs, suggested accounts or individual
+// carousel children as posts. The media object must have a stable ID,
+// an owner and actual media representation metadata.
+function captureLooksLikeMedia(node) {
+  return (node.pk != null || node.id != null) &&
+    (node.media_type != null || node.is_video != null ||
+      /^Graph(?:Image|Video|Sidecar)$/.test(node.__typename || "") ||
+      node.carousel_media || node.edge_sidecar_to_children ||
+      node.image_versions2 || node.display_resources || node.video_versions || node.video_url);
+}
+
+function captureTagTarget(node, username) {
+  const tags = Array.isArray(node.usertags?.in) ? node.usertags.in :
+    Array.isArray(node.edge_media_to_tagged_user?.edges) ?
+      node.edge_media_to_tagged_user.edges.map(edge => edge?.node) : [];
+  const owners = tags.map(tag => captureOwner(tag?.user)).filter(Boolean)
+    .filter(user => captureSameName(user.username, username));
+  return new Set(owners.map(user => user.pk)).size === 1 ? owners[0] : null;
+}
+
+function collectCapture(root, scope, route, accept, stats) {
+  const stack = [{node: root, reel: null, storyContext: false}];
+  let visited = 0;
+  while (stack.length) {
+    const {node, reel, storyContext} = stack.pop();
+    if (!node || typeof node !== "object") continue;
+    if (++visited > 250000) throw new Error("limit");
+    if (Array.isArray(node)) {
+      for (const child of node) stack.push({node: child, reel, storyContext});
+      continue;
+    }
+    // A highlight ID is not a media ID. Only accept items from a reel
+    // whose container identifies the selected highlight.
+    let nextReel = reel;
+    const reelID = typeof node.id === "string" ? /^highlight:([1-9][0-9]{0,29})$/.exec(node.id)?.[1] : null;
+    if (Array.isArray(node.items) && (storyContext || reelID || node.reel_type)) {
+      nextReel = {
+        user: captureOwner(node.user) || captureOwner(node.owner),
+        highlight: reelID || (String(node.reel_type || "").includes("highlight") ? captureID(node.id) : null),
+      };
+    }
+    if (captureLooksLikeMedia(node)) {
+      stats.candidates++;
+      const media = captureMedia(node, reel?.user);
+      if (!media) continue;
+      stats.normalized++;
+      let category = route.category, target = media.user;
+      if (scope.kind === "Post") {
+        if (media.code !== scope.value) continue;
+      } else if (category === "Highlights") {
+        if (reel?.highlight !== route.key ||
+            (scope.kind === "Profile" && !captureSameName(media.user.username, scope.value))) continue;
+      } else if (category === "Tagged") {
+        target = captureTagTarget(node, scope.value);
+        if (!target) continue;
+      } else {
+        if (!captureSameName(media.user.username, scope.value)) continue;
+      }
+      const isStory = media.product_type === "story" || !!reel;
+      if (category === "Stories" || category === "Highlights") {
+        if (!isStory) continue;
+        if (scope.kind === "Stories" && scope.detail && media.pk !== scope.detail) continue;
+      } else {
+        if (isStory) continue;
+        if (category === "Reels" && media.media_type !== 2) continue;
+        if (category === "Posts" && !scope.detail && media.product_type === "clips")
+          category = "Reels";
+      }
+      accept({category, key: route.key, item: media, target,
+        ...(category === "Tagged" ? {tagged_target: target.pk} : {})});
+      continue;
+    }
+    for (const [key, child] of Object.entries(node)) {
+      if (!child || typeof child !== "object") continue;
+      // Do not descend into unrelated nested profile suggestions, comments,
+      // direct messaging or authentication objects.
+      if (/^(?:comments|likers|likers_info|suggested_users|suggested_profiles|recommendations|direct_inbox|inbox|viewer|viewer_data|session|credentials|tokens)$/i.test(key))
+        continue;
+      const isReel = /(?:^|_)reels_media(?:__connection)?$|^(?:reels|reel|story_reel)$/.test(key);
+      stack.push({node: child, reel: key === "items" ? nextReel : reel,
+        storyContext: storyContext || isReel});
+    }
+  }
+}
+
+function captureParse(text) {
+  if (typeof text !== "string" || text.length > CAPTURE_MAX_BODY) return [];
+  const clean = text.trim().replace(/^for\s*\(\s*;\s*;\s*\)\s*;\s*/, "");
+  try { return [JSON.parse(clean)]; } catch {}
+  const roots = [];
+  for (const line of clean.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try { roots.push(JSON.parse(line)); } catch {}
+    if (roots.length > 1024) throw new Error("limit");
+  }
+  return roots;
+}
+
+function mergeCaptureMedia(old, fresh) {
+  if (old.media_type !== fresh.media_type || old.user.pk !== fresh.user.pk) return old;
+  const out = {...old, ...fresh};
+  function candidates(a, b) {
+    return [...new Map([...(a || []), ...(b || [])].map(v => [v.url, v])).values()].slice(0, 128);
+  }
+  if (old.media_type === 8) {
+    if (old.carousel_media.length !== fresh.carousel_media.length ||
+        old.carousel_media.some((v, i) => v.pk !== fresh.carousel_media[i].pk)) return old;
+    out.carousel_media = old.carousel_media.map((v, i) => mergeCaptureMedia(v, fresh.carousel_media[i]));
+  } else if (old.media_type === 1) {
+    out.image_versions2 = {candidates: candidates(old.image_versions2?.candidates, fresh.image_versions2?.candidates)};
+    out.display_resources = candidates(old.display_resources, fresh.display_resources);
+  } else {
+    out.video_versions = candidates(old.video_versions, fresh.video_versions);
+    // Keep an offered complete DASH manifest if a later observation omits it.
+    if (!fresh.video_dash_manifest && old.video_dash_manifest) out.video_dash_manifest = old.video_dash_manifest;
+  }
+  return out;
+}
+
+class BrowserCapture {
+  constructor(connection, request, identity, render) {
+    this.c = connection;
+    this.viewer = request.viewer;
+    this.automatic = connection.automatic === true;
+    this.highlights = new Set();
+    this.coverage = {};
+    this.stopReason = "";
+    this.kind = request.params.kind;
+    this.value = request.params.value;
+    this.detail = request.params.detail || "";
+    this.identity = identity;
+    this.render = render;
+    this.target = {tabId: connection.tab};
+    this.state = "ready";
+    this.reason = "";
+    this.records = new Map();
+    this.stats = {responses: 0, bodies: 0, roots: 0, candidates: 0, normalized: 0, bootstrap: 0};
+    this.pending = new Map();
+    this.tasks = new Set();
+    this.user = null;
+    this.bytes = 0;
+    this.attached = false;
+    this.closed = false;
+    this.starting = false;
+    this.generation = 0;
+    this.frame = null;
+    this.loader = null;
+    this.route = null;
+    this.event = (source, method, params) => {
+      if (source.tabId === this.target.tabId && !source.sessionId) this.onEvent(method, params);
+    };
+    this.detached = source => {
+      if (source.tabId !== this.target.tabId) return;
+      this.attached = false;
+      if (["recording", "finishing"].includes(this.state)) void this.fail("debugger");
+    };
+  }
+
+  async inScope() {
+    try { return !!captureRoute(this, (await chrome.tabs.get(this.target.tabId)).url); }
+    catch { return false; }
+  }
+
+  async verify() {
+    try {
+      const tab = await chrome.tabs.get(this.target.tabId);
+      const route = captureRoute(this, tab.url);
+      if (!route || tab.incognito) return null;
+      const identity = await this.identity(this.c, this.viewer);
+      if (identity && (identity.changed || identity.viewer !== this.viewer)) {
+        void this.fail("account");
+        return null;
+      }
+      return identity ? {...identity, route} : null;
+    } catch { return null; }
+  }
+
+  async start() {
+    if (this.state !== "ready" || this.starting || this.closed) return;
+    this.starting = true;
+    this.render(this);
+    try {
+      if (this.automatic) {
+        const initial = await this.identity(this.c, this.viewer);
+        if (!initial || initial.viewer !== this.viewer) throw new Error("account");
+      } else if (!(await this.verify())) throw new Error("account");
+      if (this.closed || this.state !== "ready") return;
+      chrome.debugger.onEvent.addListener(this.event);
+      chrome.debugger.onDetach.addListener(this.detached);
+      this.port = chrome.runtime.connect({name: "copperminer-capture"});
+      this.attachPromise = new Promise((resolve, reject) => {
+        const port = this.port;
+        const timeout = setTimeout(() => reject(new Error("debugger")), 10000);
+        const listener = msg => {
+          if (msg.type !== "attached" && msg.type !== "failed") return;
+          clearTimeout(timeout);
+          port.onMessage.removeListener(listener);
+          if (msg.type === "attached") resolve();
+          else reject(new Error("debugger"));
+        };
+        port.onMessage.addListener(listener);
+        port.onDisconnect.addListener(() => {
+          clearTimeout(timeout);
+          reject(new Error("debugger"));
+          if (["recording", "finishing"].includes(this.state) && this.port === port)
+            void this.fail("debugger");
+        });
+        port.postMessage({type: "attach", tabId: this.target.tabId});
+      });
+      await this.attachPromise;
+      this.attached = true;
+      if (this.closed || this.state !== "ready") { await this.detach(); return; }
+      await chrome.debugger.sendCommand(this.target, "Page.enable");
+      const tree = await chrome.debugger.sendCommand(this.target, "Page.getFrameTree");
+      this.frame = tree.frameTree.frame.id;
+      this.loader = tree.frameTree.frame.loaderId;
+      this.route = this.automatic ? null : captureRoute(this, tree.frameTree.frame.url);
+      if (!this.automatic && !this.route) throw new Error("scope");
+      await chrome.debugger.sendCommand(this.target, "Network.enable", {
+        maxTotalBufferSize: 24 * 1024 * 1024,
+        maxResourceBufferSize: CAPTURE_MAX_BODY,
+      });
+      if (this.closed || this.state !== "ready") { await this.detach(); return; }
+      this.state = "recording";
+      this.render(this);
+      if (this.automatic) void this.runAutomatic();
+    } catch (e) {
+      if (!this.closed) await this.fail(e.message === "scope" || e.message === "account" ? e.message : "debugger");
+    } finally {
+      this.starting = false;
+      if (!this.closed) this.render(this);
+    }
+  }
+
+  onEvent(method, p) {
+    if (!["recording", "finishing"].includes(this.state) || this.closed) return;
+    if (method === "Page.frameNavigated" && !p.frame.parentId) {
+      this.generation++;
+      this.pending.clear();
+      this.frame = p.frame.id;
+      this.loader = p.frame.loaderId;
+      this.route = captureRoute(this, p.frame.url);
+      if (!this.route) void this.fail("scope");
+    } else if (method === "Page.navigatedWithinDocument" && p.frameId === this.frame) {
+      this.generation++;
+      this.pending.clear();
+      this.route = captureRoute(this, p.url);
+      if (!this.route) void this.fail("scope");
+    } else if (this.state !== "recording") {
+      return;
+    } else if (method === "Network.responseReceived") {
+      const r = p.response;
+      // A refused document navigation is also an access rejection, not an
+      // empty page or a reason to try another extraction route.
+      if (p.frameId === this.frame && p.type === "Document" &&
+          [401, 403, 429].includes(r.status)) {
+        void this.fail("rejected"); return;
+      }
+      if (!this.route || p.frameId !== this.frame || p.loaderId !== this.loader ||
+          !["XHR", "Fetch"].includes(p.type) || !captureMetadataURL(r.url)) return;
+      this.stats.responses++;
+      if (r.status === 401 || r.status === 403 || r.status === 429) {
+        void this.fail("rejected"); return;
+      }
+      if (r.status !== 200 || !/(?:json|javascript|text\/plain)/i.test(r.mimeType || "")) return;
+      if (this.pending.size >= 256) { void this.fail("limit"); return; }
+      this.pending.set(p.requestId, {generation: this.generation, route: {...this.route}});
+    } else if (method === "Network.loadingFailed") {
+      this.pending.delete(p.requestId);
+    } else if (method === "Network.loadingFinished") {
+      const record = this.pending.get(p.requestId);
+      this.pending.delete(p.requestId);
+      if (!record || record.generation !== this.generation ||
+          p.encodedDataLength > CAPTURE_MAX_BODY) return;
+      if (this.tasks.size >= 32) { void this.fail("limit"); return; }
+      const task = this.consume(p.requestId, record);
+      this.tasks.add(task);
+      void task.finally(() => this.tasks.delete(task));
+    }
+  }
+
+  async consume(id, record) {
+    try {
+      // Retrieve the completed body before the browser can evict it. Keep
+      // it only in this bounded task until the new document is verified.
+      const body = await chrome.debugger.sendCommand(this.target, "Network.getResponseBody", {requestId: id});
+      let identity = null;
+      const deadline = Date.now() + 10000;
+      do {
+        if (this.closed || !["recording", "finishing"].includes(this.state) ||
+            record.generation !== this.generation) return;
+        identity = await this.verify();
+        if (identity) break;
+        await new Promise(resolve => setTimeout(resolve, 250));
+      } while (this.automatic && Date.now() < deadline);
+      if (!identity || identity.route.category !== record.route.category ||
+          identity.route.key !== record.route.key) return;
+      if (this.closed || !["recording", "finishing"].includes(this.state) ||
+          record.generation !== this.generation) return;
+      if (typeof body.body !== "string" || body.body.length > CAPTURE_MAX_BODY) return;
+      let text = body.body;
+      if (body.base64Encoded) {
+        text = new TextDecoder().decode(Uint8Array.from(atob(text), x => x.charCodeAt(0)));
+      }
+      // Never retain an unfiltered response body.
+      const current = await this.verify();
+      if (!current || identity.documentId !== current.documentId ||
+          current.route.category !== record.route.category || current.route.key !== record.route.key ||
+          record.generation !== this.generation || this.closed ||
+          !["recording", "finishing"].includes(this.state)) return;
+      this.stats.bodies++;
+      for (const root of captureParse(text)) {
+        this.stats.roots++;
+        if (root?.status === "fail" || (Array.isArray(root?.errors) && root.errors.length)) continue;
+        collectCapture(root, this, record.route, record => this.accept(record), this.stats);
+      }
+      this.render(this);
+    } catch (e) {
+      if (e.message === "limit") void this.fail("limit");
+      // A completed body can be evicted by Chrome. It is not proof of an
+      // empty collection; the snapshot is always explicitly partial.
+    }
+  }
+
+  accept(record) {
+    if (this.closed || this.stopReason || !["recording", "finishing"].includes(this.state)) return;
+    const {target, ...entry} = record;
+    if (this.user && (this.user.pk !== target.pk || !captureSameName(this.user.username, target.username)))
+      return;
+    this.user = {...this.user, ...target};
+    const key = entry.category + ":" + entry.key + ":" + entry.item.pk;
+    const previous = this.records.get(key);
+    if (previous) entry.item = mergeCaptureMedia(previous.item, entry.item);
+    const size = value => new TextEncoder().encode(JSON.stringify(value)).length;
+    const bytes = size(entry);
+    const total = this.bytes - (previous ? size(previous) : 0) + bytes;
+    if (total > CAPTURE_MAX_SNAPSHOT || (!previous && this.records.size >= CAPTURE_MAX_ENTRIES)) {
+      this.stopReason = "memory-limit";
+      return;
+    }
+    this.bytes = total;
+    this.records.set(key, entry);
+  }
+
+
+  active() {
+    return !this.closed && this.state === "recording";
+  }
+
+  async delay(ms) {
+    await new Promise(resolve => setTimeout(resolve, ms));
+    return this.active();
+  }
+
+  async readBootstrap(identity) {
+    const results = await chrome.scripting.executeScript({
+      target: {tabId: this.target.tabId, documentIds: [identity.documentId]},
+      func: () => {
+        const values = [];
+        let total = 0;
+        for (const script of document.querySelectorAll('script[type="application/json"]')) {
+          const text = script.textContent || "";
+          if (!/(?:image_versions2|display_resources|video_versions|video_url|carousel_media|GraphImage|GraphVideo|GraphSidecar)/.test(text))
+            continue;
+          total += text.length;
+          if (total > 8 * 1024 * 1024) break;
+          values.push(text);
+        }
+        return {url: location.href, values};
+      },
+    });
+    const result = results[0]?.result;
+    const route = result && captureRoute(this, result.url);
+    if (this.closed || !["recording", "finishing"].includes(this.state) ||
+        results.length !== 1 || !route || results[0].documentId !== identity.documentId ||
+        route.category !== identity.route.category || route.key !== identity.route.key) return null;
+    const current = await this.verify();
+    if (!current || current.documentId !== identity.documentId ||
+        current.route.category !== route.category || current.route.key !== route.key) return null;
+    for (const value of result.values) {
+      for (const root of captureParse(value)) {
+        this.stats.bootstrap++;
+        collectCapture(root, this, route, entry => this.accept(entry), this.stats);
+      }
+    }
+    return route;
+  }
+
+  async navigate(url) {
+    const expected = captureRoute(this, url);
+    if (!this.active() || !expected) throw new Error("scope");
+    const previous = this.generation;
+    this.route = null;
+    this.pending.clear();
+    // Keep the browsing tab visible so the site's normal layout and
+    // lazy-loaded collections can run. This does not change window focus.
+    await chrome.tabs.update(this.target.tabId, {url, active: true});
+    const deadline = Date.now() + 30000;
+    while (this.active() && Date.now() < deadline) {
+      const tab = await chrome.tabs.get(this.target.tabId);
+      if (this.generation !== previous && tab.status === "complete") {
+        const identity = await this.verify();
+        if (identity) {
+          if (identity.route.category !== expected.category || identity.route.key !== expected.key)
+            throw new Error("scope");
+          this.c.documentId = identity.documentId;
+          return identity;
+        }
+      }
+      await this.delay(250);
+    }
+    throw new Error("navigation");
+  }
+
+  async inspectPage(identity, scroll) {
+    const results = await chrome.scripting.executeScript({
+      target: {tabId: this.target.tabId, documentIds: [identity.documentId]},
+      args: [scroll],
+      func: move => {
+        const main = document.querySelector("main,[role=main]");
+        const root = document.scrollingElement;
+        if (!root || !main) return null;
+        const links = [...main.querySelectorAll("a[href]")].slice(0, 10000)
+          .map(a => a.href);
+        const before = root.scrollTop;
+        if (move) root.scrollTop = Math.min(root.scrollHeight, before + Math.max(400, innerHeight * 0.85));
+        return {links, height: root.scrollHeight, top: root.scrollTop,
+          viewport: root.clientHeight, bottom: root.scrollTop + root.clientHeight >= root.scrollHeight - 4};
+      },
+    });
+    if (results.length !== 1 || results[0].documentId !== identity.documentId) throw new Error("scope");
+    return results[0].result;
+  }
+
+  async settle() {
+    // Network responses remain bound to the current loader and account.
+    // Wait for pending media responses before moving to another collection.
+    const deadline = Date.now() + 20000;
+    let last = this.stats.responses;
+    let quiet = Date.now();
+    while (this.active() && Date.now() < deadline) {
+      if (this.stats.responses !== last || this.pending.size || this.tasks.size) {
+        last = this.stats.responses;
+        quiet = Date.now();
+      }
+      if (Date.now() - quiet >= 1600) return true;
+      await this.delay(250);
+    }
+    return false;
+  }
+
+  async scanPage(url, scrolling) {
+    const identity = await this.navigate(url);
+    const route = identity.route;
+    const key = route.category + ":" + route.key;
+    if (!await this.settle()) { this.coverage[key] = "network-busy"; return []; }
+    if (!await this.readBootstrap(identity)) throw new Error("scope");
+    const links = new Set();
+    let stable = 0, signature = "";
+    const limit = scrolling ? 300 : 1;
+    for (let i = 0; this.active() && i < limit; i++) {
+      if (this.stopReason || Date.now() >= this.automaticDeadline) {
+        this.stopReason ||= "time-limit";
+        this.coverage[key] = this.stopReason;
+        return [...links];
+      }
+      const current = await this.verify();
+      if (!current || current.documentId !== identity.documentId ||
+          current.route.category !== route.category || current.route.key !== route.key)
+        throw new Error("scope");
+      const page = await this.inspectPage(identity, scrolling);
+      if (!page) { this.coverage[key] = "no-main"; return [...links]; }
+      for (const link of page.links) {
+        if (links.size >= 10000) throw new Error("limit");
+        links.add(link);
+      }
+      const now = [page.height, page.top, links.size, this.records.size, this.stats.responses].join(":");
+      stable = page.bottom && now === signature ? stable + 1 : 0;
+      signature = now;
+      this.render(this);
+      if (!scrolling || stable >= 3) {
+        this.coverage[key] = scrolling ? "visible-end" : "page-observed";
+        return [...links];
+      }
+      if (!await this.delay(1000)) return [...links];
+      if (!await this.settle()) { this.coverage[key] = "network-busy"; return [...links]; }
+    }
+    this.coverage[key] = "step-limit";
+    return [...links];
+  }
+
+  async runAutomatic() {
+    const base = "https://www.instagram.com/";
+    const name = this.value;
+    this.automaticDeadline = Date.now() + 720000;
+    const more = () => this.active() && !this.stopReason && Date.now() < this.automaticDeadline;
+    try {
+      if (this.kind === "Profile") {
+        const route = this.detail || "posts";
+        const path = route === "posts" ? name + "/" : name + "/" + route + "/";
+        const links = await this.scanPage(base + path, true);
+        if (!this.detail && more()) {
+          // Follow only first-party story/highlight links actually present
+          // on the target profile. Never guess highlight IDs.
+          let story = null;
+          for (const link of links) {
+            let url;
+            try { url = new URL(link); } catch { continue; }
+            if (url.origin !== base.slice(0, -1)) continue;
+            const parts = url.pathname.split("/").filter(Boolean);
+            if (parts[0] === "stories" && parts[1] === "highlights" &&
+                parts.length === 3 && /^[1-9][0-9]{0,29}$/.test(parts[2])) {
+              if (this.highlights.size < 100) this.highlights.add(parts[2]);
+            } else if (parts[0] === "stories" && captureSameName(parts[1], name) &&
+                parts.length >= 2 && parts.length <= 3) story = base + "stories/" + name + "/";
+          }
+          for (const sub of ["reels", "tagged"]) {
+            if (!more()) break;
+            await this.scanPage(base + name + "/" + sub + "/", true);
+          }
+          if (story && more()) await this.scanPage(story, false);
+          for (const id of this.highlights) {
+            if (!more()) break;
+            await this.scanPage(base + "stories/highlights/" + id + "/", false);
+          }
+        }
+      } else {
+        const path = this.kind === "Stories" ? "stories/" + name + "/" + (this.detail ? this.detail + "/" : "") :
+          this.kind === "Highlights" ? "stories/highlights/" + name + "/" :
+          (this.detail === "reel" ? "reel/" : "p/") + name + "/";
+        await this.scanPage(base + path, false);
+      }
+      if (this.active()) {
+        if (Date.now() >= this.automaticDeadline) this.stopReason ||= "time-limit";
+        await this.finish();
+      }
+    } catch (e) {
+      if (this.active()) await this.fail(["scope", "account", "limit", "navigation"].includes(e.message) ?
+        e.message : "debugger");
+    }
+  }
+
+  async finish() {
+    if (this.state !== "recording" || this.closed) return;
+    this.state = "finishing";
+    this.render(this);
+    try {
+      await Promise.all([...this.tasks]);
+      if (this.closed || this.state !== "finishing") return;
+      const identity = await this.verify();
+      if (!identity) { await this.fail("account"); return; }
+      const generation = this.generation;
+      const route = await this.readBootstrap(identity);
+      if (!route) { await this.fail("scope"); return; }
+      const final = await this.verify();
+      if (!final || final.documentId !== identity.documentId) { await this.fail("account"); return; }
+      if (generation !== this.generation || route.category !== final.route.category ||
+          route.key !== final.route.key || identity.route.category !== route.category ||
+          identity.route.key !== route.key) { await this.fail("scope"); return; }
+      if (this.closed || this.state !== "finishing") return;
+      if (!this.records.size || !this.user) { await this.fail("empty"); return; }
+      this.c.documentId = final.documentId;
+      const snapshot = {state: "finished", viewer: this.viewer, user: this.user,
+        records: [...this.records.values()], stats: {...this.stats}, coverage: {...this.coverage},
+        stopReason: this.stopReason};
+      await this.detach();
+      if (this.closed || this.state !== "finishing") return;
+      this.snapshot = snapshot;
+      this.state = "finished";
+      this.render(this);
+    } catch (e) {
+      if (!this.closed) await this.fail(e.message === "limit" ? "limit" : "debugger");
+    }
+  }
+
+  detach() {
+    if (!this.detachPromise) this.detachPromise = this.detachImpl();
+    return this.detachPromise;
+  }
+
+  async detachImpl() {
+    chrome.debugger.onEvent.removeListener(this.event);
+    chrome.debugger.onDetach.removeListener(this.detached);
+    this.pending.clear();
+    this.attached = false;
+    const port = this.port;
+    this.port = null;
+    if (port) {
+      // Wait for the worker's detach acknowledgement. If the connection
+      // disappears first, its disconnect handler releases the lease.
+      await new Promise(resolve => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timeout);
+          try { port.onMessage.removeListener(listener); } catch {}
+          try { port.disconnect(); } catch {}
+          resolve();
+        };
+        const listener = msg => { if (msg.type === "detached") finish(); };
+        const timeout = setTimeout(finish, 3000);
+        port.onMessage.addListener(listener);
+        port.onDisconnect.addListener(finish);
+        try { port.postMessage({type: "detach"}); } catch { finish(); }
+      });
+    }
+  }
+
+  async fail(reason) {
+    if (this.closed || this.state === "failed" || this.state === "finished") return;
+    this.state = "failed";
+    this.reason = reason;
+    this.records.clear();
+    this.snapshot = null;
+    await this.detach();
+    this.render(this);
+  }
+
+  async dispose() {
+    this.closed = true;
+    this.records.clear();
+    this.snapshot = null;
+    await this.detach();
+    // Attachment may have been awaiting a Chrome permission response.
+    if (this.attachPromise) {
+      try { await this.attachPromise; } catch {}
+      await this.detach();
+    }
+  }
+}
