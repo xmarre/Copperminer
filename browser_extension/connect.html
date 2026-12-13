@@ -9,6 +9,13 @@
 <input id="code" autocomplete="off" spellcheck="false" required>
 <button id="connect" type="submit">Connect</button></form>
 <button id="disconnect" type="button" disabled>Disconnect</button>
+<section id="capture" hidden>
+<p id="captureStatus" role="status"></p>
+<p>Capture reads media metadata from responses that Instagram sends to the selected tab during your normal browsing. It does not replay requests. Chrome displays a debugging notice. Only matching media metadata is retained locally.</p>
+<button id="startCapture" type="button">Start capture</button>
+<button id="finishCapture" type="button" disabled>Finish capture</button>
+<button id="cancelCapture" type="button">Cancel capture</button>
+</section>
 <p id="status" role="status">Open Instagram in your regular browser and start discovery in Copperminer.</p>
 <p>Keep this page and the selected Instagram tab open while downloading. Disconnect before switching accounts.</p>
-</main><script src="connect.js"></script></body></html>
+</main><script src="capture.js"></script><script src="connect.js"></script></body></html>
