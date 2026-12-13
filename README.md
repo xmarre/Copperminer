@@ -181,7 +181,8 @@ archive index code processes the captured representations.
 
 If automatic navigation is not enabled at pairing, manual capture remains
 available for the exact target page. The selected tab and connection page
-must remain open. Chrome displays a debugging notice during capture.
+must remain open. Chrome displays a debugging notice during capture and activates the selected
+Instagram tab so its ordinary page loading and scrolling can run.
 Capture stops on authentication rejection, rate limiting, target or account
 changes, or cancellation. Only matching media metadata is exported; cookies,
 headers and raw responses remain in Chrome.

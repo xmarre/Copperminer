@@ -64,7 +64,8 @@ class CapturePlan(unittest.TestCase):
             with self.subTest(kind=kind, record=record):
                 self.c.capture.return_value = snapshot([record])
                 with self.assertRaises(api.Error):
-                    discover_capture(self.c, ROOT, kind, value, detail)
+                    url = api.WEB + "p/" + value + "/" if kind == "Post" else ROOT
+                    discover_capture(self.c, url, kind, value, detail)
 
     def test_capture_client_does_not_issue_metadata_requests(self):
         with patch.object(bridge, "connect", return_value=Mock()):

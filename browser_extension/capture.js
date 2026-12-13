@@ -576,7 +576,9 @@ class BrowserCapture {
     const previous = this.generation;
     this.route = null;
     this.pending.clear();
-    await chrome.tabs.update(this.target.tabId, {url});
+    // Keep the browsing tab visible so the site's normal layout and
+    // lazy-loaded collections can run. This does not change window focus.
+    await chrome.tabs.update(this.target.tabId, {url, active: true});
     const deadline = Date.now() + 30000;
     while (this.active() && Date.now() < deadline) {
       const tab = await chrome.tabs.get(this.target.tabId);
@@ -755,7 +757,12 @@ class BrowserCapture {
     }
   }
 
-  async detach() {
+  detach() {
+    if (!this.detachPromise) this.detachPromise = this.detachImpl();
+    return this.detachPromise;
+  }
+
+  async detachImpl() {
     chrome.debugger.onEvent.removeListener(this.event);
     chrome.debugger.onDetach.removeListener(this.detached);
     this.pending.clear();

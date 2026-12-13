@@ -549,7 +549,7 @@ class Client:
             raise Error("Browser capture requires an identified Chrome account.")
         if kind not in ("Profile", "Post", "Stories", "Highlights"):
             raise Error("Open a profile, post, story or highlight in Chrome before capture.")
-        finished = False
+        retain_connection = False
         try:
             def command(path, params):
                 try:
@@ -587,10 +587,14 @@ class Client:
                         self.log("Capture diagnostics: " + ", ".join(
                             f"{key}={stats[key]}" for key in fields))
                 if new_state == "finished":
-                    finished = True
+                    retain_connection = True
                     return result
                 if new_state == "failed":
                     reason = result.get("reason")
+                    # An ordinary empty result is not an account or
+                    # transport failure. Keep the consent session so another
+                    # profile can be tried without pairing again.
+                    retain_connection = automatic and reason in ("empty", "cancelled")
                     messages = {
                         "scope": "The selected tab left the capture target.",
                         "account": "Chrome account identity changed or could not be verified.",
@@ -623,7 +627,7 @@ class Client:
                     time.sleep(0.7)
             raise Intervention("Browser capture timed out. Start a new discovery.")
         finally:
-            if not finished:
+            if not retain_connection:
                 # The extension detaches when its next local poll fails.
                 instagram_bridge.disconnect()
 

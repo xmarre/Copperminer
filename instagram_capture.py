@@ -27,7 +27,9 @@ def discover_capture(c, url, kind, value, detail):
         segments = urlsplit(normalize(url)).path.strip("/").split("/")
         if segments[-1] == "embed":
             segments.pop()
-        capture_detail = "reel" if segments[-2] in ("reel", "reels") else ""
+        if len(segments) < 2 or segments[-1] != value:
+            raise Error("Capture URL does not match the requested post.")
+        capture_detail = "reel" if segments[-2] in ("reel", "reels", "tv") else ""
     snapshot = c.capture(kind, value, capture_detail)
     records = snapshot.get("records")
     if not isinstance(records, list) or not records or len(records) > 5000:

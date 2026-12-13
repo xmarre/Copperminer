@@ -222,6 +222,20 @@ async function metadata(command) {
 }
 
 async function execute(c, request) {
+  // Automatic-mode jobs can start in a new document after the previous
+  // job or an ordinary page reload. Pin the account for the entire consent
+  // session, then pin each capture to its own document and loader.
+  if (c.automatic && request.path === "document/identity") {
+    try {
+      const current = await currentCaptureIdentity(c, c.viewer || "");
+      if (current?.changed) return {error: "account"};
+      if (!current) return {error: "identity"};
+      if (c.viewer && current.viewer !== c.viewer) return {error: "account"};
+      c.viewer = current.viewer;
+      c.documentId = current.documentId;
+      return captureResult({source: "document", viewer: c.viewer});
+    } catch { return {error: "tab"}; }
+  }
   if (request.path === "capture/prepare" || request.path === "capture/status") {
     return captureCommand(c, request);
   }
@@ -362,7 +376,8 @@ async function captureCommand(c, request) {
     if (request.path === "capture/prepare") {
       await disposeCapture(c);
       const identity = await currentCaptureIdentity(c, request.viewer);
-      if (!identity || identity.viewer !== request.viewer) return {error: "account"};
+      if (!identity || identity.viewer !== request.viewer ||
+          (c.automatic && c.viewer !== request.viewer)) return {error: "account"};
       const s = new BrowserCapture(c, request, currentCaptureIdentity, renderCapture);
       if (!s.automatic && !(await s.inScope())) return captureResult({state: "failed", reason: "scope"});
       c.capture = s;
@@ -378,6 +393,7 @@ async function captureCommand(c, request) {
       s.snapshot = null;
       return captureResult(result);
     }
+    if (s.state === "failed") await s.detach();
     return captureResult({state: s.state, reason: s.reason, stats: {...s.stats},
       count: s.records.size, category: s.route?.category || ""});
   } catch {
