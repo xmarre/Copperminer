@@ -450,7 +450,17 @@ class Archive:
             raise Error("Select a shorter Instagram output path.")
         row, _ = choose(item)
         existing, previous, offered_filtered = self.existing(identity, base, row)
-        if existing and (offered_filtered or not needs_upgrade(row, previous, self.quick)):
+        # An undersized archived HDR copy must not prevent a new eligible
+        # SDR copy from being downloaded. Only skip an already measured
+        # undersized source when it is the same offered representation.
+        reuse = existing and (
+            offered_filtered
+            or (
+                not needs_upgrade(row, previous, self.quick)
+                and (not self.filtered(previous) or previous.get("source") == signature(row))
+            )
+        )
+        if reuse:
             if self.filtered(previous):
                 self.skipped += 1
                 return

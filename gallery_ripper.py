@@ -5580,11 +5580,13 @@ class GalleryRipperApp(tb.Window):
         self.thread_safe_log("Browser support installed.")
 
     def instagram_source(self, url):
-        if (
-            not instagram_api.matches(url)
-            or instagram_api.cdn(instagram_api.normalize(url))
-            or self.ig_mode.get() == "Public"
-        ):
+        if not instagram_api.matches(url) or self.ig_mode.get() == "Public":
+            return ""
+        try:
+            if instagram_api.parse(url)[0] == "Direct":
+                return ""
+        except (instagram_api.Error, ValueError):
+            # Discovery reports the invalid URL without requiring credentials.
             return ""
         if self.ig_mode.get() == "Cookie file":
             if not self.ig_file:

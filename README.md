@@ -278,7 +278,9 @@ media is replaced only when verified characteristics justify the change.
 Incomparable representations and lower-resolution versions needed to recover
 audio are retained as additional files with a stable `_variant_` suffix.
 Minimum image dimensions also apply when reusing files across albums. Changing
-the filter leaves existing files in place.
+the filter leaves existing files in place. Quick scan reuses an intact video
+fallback for an unchanged candidate selection; a changed selection or full
+scan retries the preferred representation.
 
 Separate full-file DASH tracks require FFmpeg. Windows setup includes
 `imageio-ffmpeg` as a fallback. On other platforms install FFmpeg on PATH.

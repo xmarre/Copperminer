@@ -131,9 +131,19 @@ class Transport(unittest.TestCase):
             )
             context.close.assert_called_once()
             stop = threading.Event()
-            stop.set()
+            launch = driver.return_value.__enter__.return_value.chromium.launch_persistent_context
+
+            def cancel_on_launch(*args, **kwargs):
+                stop.set()
+                return context
+
+            launch.side_effect = cancel_on_launch
+            page.goto.reset_mock()
+            context.close.reset_mock()
             with self.assertRaises(api.PacingCancelled):
                 api.browser_login(lambda _: None, stop)
+            page.goto.assert_not_called()
+            context.close.assert_called_once()
 
     def test_profile_fallback_and_authenticated_post(self):
         self.c.viewer = "9"
@@ -164,6 +174,24 @@ class Transport(unittest.TestCase):
             api.classify(Mock(status_code=403, headers={}), media=True)
         with self.assertRaisesRegex(api.Error, "permissions"):
             api.classify(Mock(status_code=403, headers={}))
+
+    def test_non_object_http_status(self):
+        for status, body, expected in [
+            (429, [], "rate limit"), (429, None, "rate limit"),
+            (401, [], "sign-in"),
+        ]:
+            with self.subTest(status=status, body=body):
+                self.c.request = Mock(return_value=nullcontext(
+                    Mock(status_code=status, headers={"Retry-After": "45"},
+                         json=Mock(return_value=body))
+                ))
+                with self.assertRaisesRegex(api.Intervention, expected):
+                    self.c.api("highlights/57/highlights_tray/")
+        self.c.request = Mock(return_value=nullcontext(
+            Mock(status_code=200, headers={}, json=Mock(return_value=[]))
+        ))
+        with self.assertRaisesRegex(api.Error, "Invalid Instagram response"):
+            self.c.api("highlights/57/highlights_tray/")
 
     def test_cookie_filter_and_isolation(self):
         with tempfile.TemporaryDirectory() as d:
@@ -707,6 +735,9 @@ class Storage(unittest.TestCase):
         tree = archive.discover(ROOT, self.log.append)
         self.c.stories = Mock(return_value=[photo(1)])
         self.c.pages = Mock(return_value=[[photo(1)]])
+        order = Mock()
+        order.attach_mock(self.c.stories, "stories")
+        order.attach_mock(self.c.pages, "pages")
         selected = [a for a in select(tree) if a[0] in ("Stories", "Posts", "a/b⭐")]
         archive.download(
             ROOT,
@@ -718,6 +749,7 @@ class Storage(unittest.TestCase):
         )
         self.assertEqual(self.c.request.call_count, 1)
         self.assertEqual(self.c.stories.call_args_list[0].args[0], "57")
+        self.assertEqual([call[0] for call in order.mock_calls], ["stories", "stories", "pages"])
         self.assertEqual(len(list(self.root.rglob("*.jpg"))), 3)
         self.c.profile.return_value = dict(USER, username="new")
         archive.download(
@@ -878,6 +910,62 @@ class Storage(unittest.TestCase):
                 )
                 self.c.stories.assert_called_once()
 
+    def test_public_select_all_and_malformed_highlights(self):
+        self.c.viewer = ""
+        self.c.profile.return_value = dict(
+            USER, profile_pic_url=CDN + "avatar",
+            lox_highlights_connection=dict(
+                edges=[dict(node=dict(id="11", title="Travel"))],
+                page_info=[True],
+            ),
+        )
+        self.c.pages = Mock(return_value=[[photo(1)]])
+        self.c.post = Mock(return_value=photo(1))
+        tree = archive.discover(ROOT, self.log.append)
+        self.assertEqual({a[0] for a in select(tree)}, {"Posts", "Profile Pictures"})
+        self.c.api.assert_not_called()
+        archive.download(ROOT, select(tree), self.root, self.log.append, tree["_instagram"])
+        self.assertEqual(len(list(self.root.rglob("*.jpg"))), 2)
+        for url in (ROOT + "reels/", ROOT + "tagged/",
+                    api.WEB + "stories/example/", api.WEB + "stories/highlights/11/"):
+            with self.assertRaisesRegex(api.Intervention, "Sign in"):
+                archive.discover(url, self.log.append)
+        # A standalone public Reel is a post, not the authenticated feed.
+        self.c.post.return_value = dict(photo(1), product_type="clips")
+        tree = archive.discover(api.WEB + "reel/B/", self.log.append)
+        self.assertEqual([a[0] for a in select(tree)], ["Reels"])
+
+    def test_malformed_authenticated_highlight_pagination(self):
+        for pagination in (dict(more_available=[True]),
+                           dict(more_available=True, next_max_id=["next"])):
+            self.c.api.return_value = dict(tray=[dict(id="highlight:11")], **pagination)
+            tree = archive.discover(ROOT, self.log.append)
+            self.assertTrue(tree["incomplete"])
+            self.assertNotIn("blocked", tree["_instagram"])
+            self.assertEqual(len(tree["children"][0]["albums"]), 1)
+            self.assertIn("Posts", {a[0] for a in select(tree)})
+
+    def test_download_interventions_block_original_plan(self):
+        self.c.pages = Mock(return_value=[[photo(1)]])
+        for operation in (self.c.validate, self.c.profile, self.c.pages):
+            with self.subTest(operation=operation):
+                tree = archive.discover(ROOT, self.log.append)
+                plan = tree["_instagram"]
+                albums = [a for a in select(tree) if a[0] == "Posts"]
+                operation.side_effect = api.Intervention("Rate limit")
+                try:
+                    with self.assertRaisesRegex(api.Intervention, "Rate limit"):
+                        archive.download(ROOT, albums, self.root, self.log.append, plan)
+                finally:
+                    operation.side_effect = None
+                self.assertEqual(plan["blocked"], "Rate limit")
+                with patch.object(archive, "Client") as factory:
+                    with self.assertRaisesRegex(api.Intervention, "Discover Galleries"):
+                        archive.download(ROOT, albums, self.root, self.log.append, plan)
+                    factory.assert_not_called()
+                new_tree = archive.discover(ROOT, self.log.append)
+                self.assertNotIn("blocked", new_tree["_instagram"])
+
     def test_highlight_pages(self):
         self.c.api.side_effect = [
             dict(
@@ -925,6 +1013,47 @@ class Storage(unittest.TestCase):
             archive.database(self.root)
 
 
+class Preflight(unittest.TestCase):
+    def test_direct_cdn_bypasses_cookie_file(self):
+        app = Mock()
+        app.ig_mode.get.return_value = "Cookie file"
+        app.ig_file = ""
+        with patch.object(gr.messagebox, "showwarning") as warn:
+            self.assertEqual(gr.GalleryRipperApp.instagram_source(app, CDN + "file"), "")
+            warn.assert_not_called()
+            self.assertIsNone(gr.GalleryRipperApp.instagram_source(app, ROOT))
+            warn.assert_called_once()
+
+    def test_git_update_installs_requirements_before_restart(self):
+        for pull_ok, install_ok, same_head in [
+            (False, False, False), (True, False, False),
+            (True, True, False), (True, True, True),
+        ]:
+            with self.subTest(pull_ok=pull_ok, install_ok=install_ok, same_head=same_head):
+                app = Mock()
+                with (
+                    patch.object(gr, "ensure_https_remote"),
+                    patch.object(gr.subprocess, "check_output",
+                                 side_effect=["old", "old" if same_head else "new"]),
+                    patch.object(gr.subprocess, "run", side_effect=[
+                        Mock(stdout="", stderr="", returncode=0 if pull_ok else 1),
+                        Mock(stdout="", stderr="", returncode=0 if install_ok else 1),
+                    ]) as run,
+                    patch.object(gr.messagebox, "showerror") as error,
+                ):
+                    gr.GalleryRipperApp.start_git_update(app)
+                    self.assertEqual(run.call_count, 2 if pull_ok else 1)
+                    if pull_ok:
+                        self.assertEqual(run.call_args.args[0],
+                                         [gr.sys.executable, "-m", "pip", "install", "-r", "requirements.txt"])
+                    if pull_ok and install_ok:
+                        app.restart_app.assert_called_once()
+                        error.assert_not_called()
+                    else:
+                        app.restart_app.assert_not_called()
+                        error.assert_called_once()
+
+
 @unittest.skipUnless(
     os.environ.get("DISPLAY") or os.name == "nt", "requires Tk display"
 )
@@ -947,4 +1076,4 @@ class Interface(unittest.TestCase):
             tree = archive.discover(ROOT, lambda _: None)
         app.insert_tree_root_safe(tree)
         app.select_all_leaf_albums()
-        self.assertEqual(len(app.selected_album_urls), 6)
+        self.assertEqual(len(app.selected_album_urls), 2)
