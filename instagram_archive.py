@@ -490,7 +490,10 @@ class Archive:
             url = p["value"]
             yield [dict(pk=str(int(digest(urlsplit(url).path), 16)), direct=url)]
         elif p["kind"] == "Post":
-            yield [p["item"]]
+            item = p["item"] if self.quick else self.c.post(p["value"])
+            if pk(item) != key:
+                raise Error("Instagram post identity changed. Discover again.")
+            yield [item]
         elif category == "Profile Pictures":
             yield [self.picture()]
         elif category == "Stories":

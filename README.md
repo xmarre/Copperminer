@@ -244,6 +244,12 @@ other collections. Otherwise Copperminer copies the file locally. It never
 prunes deleted posts. Optional **JSON sidecars** contain selected post metadata
 and can contain private text.
 
+Each profile download refreshes the account and checks its numeric ID before
+reading the first page. Run **Discover Galleries** again to update the highlight
+list or retry incomplete highlight discovery. A collection-specific failure
+leaves other albums selectable. An account challenge or rate limit stops the
+job and requires fresh discovery after the restriction clears.
+
 Quick scan stops the Posts feed after matching a sequence of 12 previously
 indexed entries in order. It excludes explicitly marked pins. Older edits,
 backdated additions and reordered posts can escape this shortcut. Clear
@@ -255,15 +261,23 @@ Instagram jobs run sequentially within one process. Do not run multiple copies
 against the same destination.
 
 **Quality.** Copperminer ranks available candidates using preview flags,
-explicit HDR signals, dimensions and bitrate where present. When metadata
+explicit HDR signals, dimensions and frame rate. Bitrate breaks ties within
+a known codec family. When metadata
 is missing, Instagram's ordering can determine the result. The selected
 image bytes retain embedded profiles, metadata and gain maps. SDR viewers
 may show only the base image. Instagram can supply a transformed or SDR-only
 version. Neither original upload quality nor HDR availability is guaranteed.
 
+The index stores measured dimensions for images and track presence for videos.
+Install ffprobe on PATH for video dimensions, codec, frame rate and HDR transfer
+information when available. Minimum image dimensions also apply when reusing
+files across albums. Changing the filter leaves existing files in place.
+
 Separate full-file DASH tracks require FFmpeg. Windows setup includes
 `imageio-ffmpeg` as a fallback. On other platforms install FFmpeg on PATH.
-The muxer copies streams without re-encoding. Protected, multi-period and
+Copperminer checks for embedded audio before fetching a separate track.
+The muxer copies streams without re-encoding. An independent progressive MP4
+can still be used when the manifest is unsupported. Protected, multi-period and
 segmented-only streams are unsupported. Instagram can change its web interfaces
 or withhold entries. An incomplete collection is reported in the log. A
 successful traversal describes only the entries the current session received.

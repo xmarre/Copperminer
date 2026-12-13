@@ -102,16 +102,25 @@ def dash(manifest):
             row = {**group.attrib, **rep.attrib, "url": url}
             kind = row.get("mimeType", "").split("/")[0] or row.get("contentType")
             if kind in ("audio", "video"):
+                try:
+                    for field in ("width", "height", "FBContentLength"):
+                        if field in row and int(row[field]) <= 0:
+                            raise ValueError
+                except ValueError:
+                    continue
                 yield kind, row
 
 
 def bitrate(row):
-    return int(row.get("bandwidth") or row.get("bitrate") or 0)
+    try:
+        return int(row.get("bandwidth") or row.get("bitrate") or 0)
+    except (ValueError, TypeError, OverflowError):
+        return 0
 
 
 def ordered(rows):
-    # Compare bitrate only within a known codec family. Use source order
-    # between families when measured dimensions and frame rates tie.
+    # Compare bitrate only within a known codec family. Prefer a specified
+    # codec to an unknown one, then retain source order across families.
     families = {}
     for i, row in enumerate(rows):
         family = codec(row) or i

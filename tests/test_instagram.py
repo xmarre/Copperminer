@@ -484,6 +484,59 @@ class Storage(unittest.TestCase):
             media.transfer(self.c, item, self.base, (0, 0)).read_bytes(), complete
         )
 
+    @unittest.skipUnless(
+        media.ffmpeg() and shutil.which("ffprobe"), "requires FFmpeg and ffprobe"
+    )
+    def test_pq_video_stream_copy(self):
+        encoders = subprocess.check_output([media.ffmpeg(), "-v", "error", "-encoders"])
+        if b"libx265" not in encoders:
+            self.skipTest("requires libx265")
+        video, sound, joined = (
+            self.root / name for name in ("pq.mp4", "audio.mp4", "joined.mp4")
+        )
+        args = [media.ffmpeg(), "-v", "error", "-f", "lavfi", "-i"]
+        subprocess.run(
+            [
+                *args,
+                "color=size=128x80:rate=30:duration=1",
+                "-c:v",
+                "libx265",
+                "-pix_fmt",
+                "yuv420p10le",
+                "-x265-params",
+                "pools=none:log-level=error:hdr10=1:max-cll=1000,400:colorprim=9:transfer=16:colormatrix=9",
+                str(video),
+            ],
+            check=True,
+        )
+        subprocess.run(
+            [*args, "sine=duration=1", "-c:a", "aac", str(sound)], check=True
+        )
+        media.mux(video, sound, joined, None)
+
+        def hevc(path):
+            return subprocess.check_output(
+                [
+                    media.ffmpeg(),
+                    "-v",
+                    "error",
+                    "-i",
+                    str(path),
+                    "-map",
+                    "0:v:0",
+                    "-c:v",
+                    "copy",
+                    "-f",
+                    "hevc",
+                    "-",
+                ]
+            )
+
+        self.assertEqual(hevc(video), hevc(joined))
+        info = media.characteristics(joined)
+        self.assertTrue(info["hdr"] and info["audio"])
+        self.assertEqual(info["fps"], 30)
+
     def test_reuse_filter_and_actual_quality(self):
         tree = archive.discover(ROOT, self.log.append)
         item = photo(1)
@@ -568,6 +621,25 @@ class Storage(unittest.TestCase):
                 url, select(tree), self.root, self.log.append, tree["_instagram"]
             )
         self.assertEqual(self.c.request.call_count, 2)
+
+    def test_full_single_post_refresh(self):
+        self.c.post = Mock(
+            side_effect=[
+                photo(1),
+                dict(photo(1), media_type=8, carousel_media=[photo(2), photo(3)]),
+            ]
+        )
+        url = api.WEB + "p/B/"
+        tree = archive.discover(url, self.log.append)
+        archive.download(
+            url,
+            select(tree),
+            self.root,
+            self.log.append,
+            tree["_instagram"],
+            quick=False,
+        )
+        self.assertEqual(len(list(self.root.rglob("*.jpg"))), 2)
 
     def test_expired_refresh(self):
         self.c.post = Mock(side_effect=[photo(1), photo(1)])
