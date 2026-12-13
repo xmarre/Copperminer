@@ -573,6 +573,8 @@ class Client:
                          "Enable automatic navigation when connecting to avoid these steps.")
             deadline = time.monotonic() + 900
             state = "ready"
+            progress = None
+            last_report = 0.0
             while time.monotonic() < deadline:
                 check(self.stop)
                 result = command("capture/status", {})
@@ -605,6 +607,15 @@ class Client:
                 if new_state != state and new_state == "recording":
                     self.log("Browser capture running." if automatic else
                              "Browser capture running. Browse the target in Chrome; finish in the extension.")
+                category, count = result.get("category"), result.get("count")
+                if (automatic and new_state == "recording" and
+                        category in ("Posts", "Reels", "Tagged", "Stories", "Highlights") and
+                        type(count) is int and 0 <= count <= 5000):
+                    now = time.monotonic()
+                    if progress is None or progress[0] != category or (
+                            progress[1] != count and now - last_report >= 10):
+                        self.log(f"Browser capture · {category} · {count} entries collected")
+                        progress, last_report = (category, count), now
                 state = new_state
                 if self.stop is not None:
                     self.stop.wait(0.7)

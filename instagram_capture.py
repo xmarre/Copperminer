@@ -2,8 +2,9 @@
 
 import re
 from collections import defaultdict
+from urllib.parse import urlsplit
 
-from instagram_api import Error, Intervention, pk, cdn
+from instagram_api import Error, Intervention, pk, cdn, normalize
 from instagram_archive import digest, avatar
 
 CATEGORIES = ("Posts", "Reels", "Tagged", "Stories", "Highlights", "Profile Pictures")
@@ -20,7 +21,14 @@ def owner(row):
 
 
 def discover_capture(c, url, kind, value, detail):
-    snapshot = c.capture(kind, value, detail)
+    # Preserve the browser's reel route for individual media URLs.
+    capture_detail = detail
+    if kind == "Post":
+        segments = urlsplit(normalize(url)).path.strip("/").split("/")
+        if segments[-1] == "embed":
+            segments.pop()
+        capture_detail = "reel" if segments[-2] in ("reel", "reels") else ""
+    snapshot = c.capture(kind, value, capture_detail)
     records = snapshot.get("records")
     if not isinstance(records, list) or not records or len(records) > 5000:
         raise Intervention("No supported media metadata captured. Browse the target and capture again.")
@@ -86,8 +94,11 @@ def discover_capture(c, url, kind, value, detail):
     if isinstance(coverage, dict):
         for handle, status in coverage.items():
             if isinstance(handle, str) and re.fullmatch(r"(?:Posts|Reels|Tagged|Stories|Highlights):[0-9]*", handle) and status in (
-                    "visible-end", "page-observed", "no-main", "network-busy", "step-limit"):
+                    "visible-end", "page-observed", "no-main", "network-busy", "step-limit", "memory-limit", "time-limit"):
                 c.log(f"Browser scan {handle.rstrip(':')}: {status}.")
+    if snapshot.get("stopReason") in ("memory-limit", "time-limit"):
+        c.log("Browser capture reached its bounded resource limit. Retaining captured entries; "
+              "collection coverage is incomplete.")
     c.log(f"Captured {sum(len(x) for x in collections.values())} entries in {len(collections)} albums. "
           "Only media delivered during this browsing session is included.")
     return tree

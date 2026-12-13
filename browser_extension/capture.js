@@ -260,7 +260,7 @@ function collectCapture(root, scope, route, accept, stats) {
       // direct messaging or authentication objects.
       if (/^(?:comments|likers|likers_info|suggested_users|suggested_profiles|recommendations|direct_inbox|inbox|viewer|viewer_data|session|credentials|tokens)$/i.test(key))
         continue;
-      const isReel = /(?:^|_)reels_media$|^(?:reels|reel|story_reel)$/.test(key);
+      const isReel = /(?:^|_)reels_media(?:__connection)?$|^(?:reels|reel|story_reel)$/.test(key);
       stack.push({node: child, reel: key === "items" ? nextReel : reel,
         storyContext: storyContext || isReel});
     }
@@ -308,6 +308,7 @@ class BrowserCapture {
     this.automatic = connection.automatic === true;
     this.highlights = new Set();
     this.coverage = {};
+    this.stopReason = "";
     this.kind = request.params.kind;
     this.value = request.params.value;
     this.detail = request.params.detail || "";
@@ -349,8 +350,8 @@ class BrowserCapture {
       const tab = await chrome.tabs.get(this.target.tabId);
       const route = captureRoute(this, tab.url);
       if (!route || tab.incognito) return null;
-      const identity = await this.identity(this.c);
-      if (identity && identity.viewer !== this.viewer) {
+      const identity = await this.identity(this.c, this.viewer);
+      if (identity && (identity.changed || identity.viewer !== this.viewer)) {
         void this.fail("account");
         return null;
       }
@@ -364,7 +365,7 @@ class BrowserCapture {
     this.render(this);
     try {
       if (this.automatic) {
-        const initial = await this.identity(this.c);
+        const initial = await this.identity(this.c, this.viewer);
         if (!initial || initial.viewer !== this.viewer) throw new Error("account");
       } else if (!(await this.verify())) throw new Error("account");
       if (this.closed || this.state !== "ready") return;
@@ -433,6 +434,12 @@ class BrowserCapture {
       return;
     } else if (method === "Network.responseReceived") {
       const r = p.response;
+      // A refused document navigation is also an access rejection, not an
+      // empty page or a reason to try another extraction route.
+      if (p.frameId === this.frame && p.type === "Document" &&
+          [401, 403, 429].includes(r.status)) {
+        void this.fail("rejected"); return;
+      }
       if (!this.route || p.frameId !== this.frame || p.loaderId !== this.loader ||
           !["XHR", "Fetch"].includes(p.type) || !captureMetadataURL(r.url)) return;
       this.stats.responses++;
@@ -500,7 +507,7 @@ class BrowserCapture {
   }
 
   accept(record) {
-    if (this.closed || !["recording", "finishing"].includes(this.state)) return;
+    if (this.closed || this.stopReason || !["recording", "finishing"].includes(this.state)) return;
     const {target, ...entry} = record;
     if (this.user && (this.user.pk !== target.pk || !captureSameName(this.user.username, target.username)))
       return;
@@ -508,10 +515,13 @@ class BrowserCapture {
     const key = entry.category + ":" + entry.key + ":" + entry.item.pk;
     const previous = this.records.get(key);
     if (previous) entry.item = mergeCaptureMedia(previous.item, entry.item);
-    const bytes = JSON.stringify(entry).length;
-    const total = this.bytes - (previous ? JSON.stringify(previous).length : 0) + bytes;
-    if (total > CAPTURE_MAX_SNAPSHOT || (!previous && this.records.size >= CAPTURE_MAX_ENTRIES))
-      throw new Error("limit");
+    const size = value => new TextEncoder().encode(JSON.stringify(value)).length;
+    const bytes = size(entry);
+    const total = this.bytes - (previous ? size(previous) : 0) + bytes;
+    if (total > CAPTURE_MAX_SNAPSHOT || (!previous && this.records.size >= CAPTURE_MAX_ENTRIES)) {
+      this.stopReason = "memory-limit";
+      return;
+    }
     this.bytes = total;
     this.records.set(key, entry);
   }
@@ -561,7 +571,8 @@ class BrowserCapture {
   }
 
   async navigate(url) {
-    if (!this.active() || !captureRoute(this, url)) throw new Error("scope");
+    const expected = captureRoute(this, url);
+    if (!this.active() || !expected) throw new Error("scope");
     const previous = this.generation;
     this.route = null;
     this.pending.clear();
@@ -572,6 +583,8 @@ class BrowserCapture {
       if (this.generation !== previous && tab.status === "complete") {
         const identity = await this.verify();
         if (identity) {
+          if (identity.route.category !== expected.category || identity.route.key !== expected.key)
+            throw new Error("scope");
           this.c.documentId = identity.documentId;
           return identity;
         }
@@ -628,6 +641,11 @@ class BrowserCapture {
     let stable = 0, signature = "";
     const limit = scrolling ? 300 : 1;
     for (let i = 0; this.active() && i < limit; i++) {
+      if (this.stopReason || Date.now() >= this.automaticDeadline) {
+        this.stopReason ||= "time-limit";
+        this.coverage[key] = this.stopReason;
+        return [...links];
+      }
       const current = await this.verify();
       if (!current || current.documentId !== identity.documentId ||
           current.route.category !== route.category || current.route.key !== route.key)
@@ -656,12 +674,14 @@ class BrowserCapture {
   async runAutomatic() {
     const base = "https://www.instagram.com/";
     const name = this.value;
+    this.automaticDeadline = Date.now() + 720000;
+    const more = () => this.active() && !this.stopReason && Date.now() < this.automaticDeadline;
     try {
       if (this.kind === "Profile") {
         const route = this.detail || "posts";
         const path = route === "posts" ? name + "/" : name + "/" + route + "/";
         const links = await this.scanPage(base + path, true);
-        if (!this.detail && this.active()) {
+        if (!this.detail && more()) {
           // Follow only first-party story/highlight links actually present
           // on the target profile. Never guess highlight IDs.
           let story = null;
@@ -677,12 +697,12 @@ class BrowserCapture {
                 parts.length >= 2 && parts.length <= 3) story = base + "stories/" + name + "/";
           }
           for (const sub of ["reels", "tagged"]) {
-            if (!this.active()) return;
+            if (!more()) break;
             await this.scanPage(base + name + "/" + sub + "/", true);
           }
-          if (story && this.active()) await this.scanPage(story, false);
+          if (story && more()) await this.scanPage(story, false);
           for (const id of this.highlights) {
-            if (!this.active()) return;
+            if (!more()) break;
             await this.scanPage(base + "stories/highlights/" + id + "/", false);
           }
         }
@@ -692,7 +712,10 @@ class BrowserCapture {
           (this.detail === "reel" ? "reel/" : "p/") + name + "/";
         await this.scanPage(base + path, false);
       }
-      if (this.active()) await this.finish();
+      if (this.active()) {
+        if (Date.now() >= this.automaticDeadline) this.stopReason ||= "time-limit";
+        await this.finish();
+      }
     } catch (e) {
       if (this.active()) await this.fail(["scope", "account", "limit", "navigation"].includes(e.message) ?
         e.message : "debugger");
@@ -720,7 +743,8 @@ class BrowserCapture {
       if (!this.records.size || !this.user) { await this.fail("empty"); return; }
       this.c.documentId = final.documentId;
       const snapshot = {state: "finished", viewer: this.viewer, user: this.user,
-        records: [...this.records.values()], stats: {...this.stats}, coverage: {...this.coverage}};
+        records: [...this.records.values()], stats: {...this.stats}, coverage: {...this.coverage},
+        stopReason: this.stopReason};
       await this.detach();
       if (this.closed || this.state !== "finishing") return;
       this.snapshot = snapshot;

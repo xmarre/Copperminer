@@ -170,7 +170,8 @@ archive index code processes the captured representations.
    Open any signed-in Instagram tab that Copperminer can use for navigation.
 2. Select **Browser capture**, enter a target URL and start discovery. Open
    the extension, select the tab, enable automatic navigation, and enter
-   the connection code. Consent remains in effect until disconnection.
+   the connection code. Consent remains in effect until disconnection. Opening stories may mark them
+   as viewed.
 3. Copperminer opens and scrolls the requested profile automatically. It
    visits its Reels and tagged tabs and follows story/highlight links
    exposed on the profile. Select the resulting albums and download.
@@ -188,7 +189,8 @@ headers and raw responses remain in Chrome.
 A stable visible page end is not proof of complete history. Captured albums
 remain partial snapshots. Stories and highlights not linked by the profile
 may require their own URLs. Expired media requires rediscovery. Capture has
-bounded navigation, response and memory limits. The log reports scan outcomes
+bounded navigation, response and memory limits; the captured entries are retained
+when the snapshot reaches its time or memory limit. The log reports scan outcomes
 and response/normalization counts. Live site compatibility is not guaranteed.
 
 ### Request pacing

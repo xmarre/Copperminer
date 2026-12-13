@@ -50,6 +50,7 @@ async function metadata(command) {
   // bootstrap. A cookie alone can be stale; a target profile's ID is not
   // proof of the viewer. Never send the document or any session tokens.
   if (command.path === "document/identity") {
+    if (command.viewer && current !== command.viewer) return {error: "account"};
     if (!/^[1-9][0-9]{0,29}$/.test(current) ||
         document.querySelector('input[type="password"]')) {
       return {error: "identity"};
@@ -318,13 +319,15 @@ function captureResult(data) {
   return {status: 200, json: true, data, retry_after: ""};
 }
 
-async function currentCaptureIdentity(c) {
+async function currentCaptureIdentity(c, expected = "") {
   const results = await chrome.scripting.executeScript({
     target: {tabId: c.tab, frameIds: [0]}, func: metadata,
-    args: [{path: "document/identity", post: false, params: {}, viewer: ""}],
+    args: [{path: "document/identity", post: false, params: {}, viewer: expected}],
   });
   const result = results[0];
-  if (results.length !== 1 || !result?.documentId || result.result?.status !== 200) return null;
+  if (results.length !== 1 || !result?.documentId) return null;
+  if (result.result?.error === "account") return {changed: true};
+  if (result.result?.status !== 200) return null;
   return {viewer: result.result.data.viewer, documentId: result.documentId};
 }
 
@@ -358,7 +361,7 @@ async function captureCommand(c, request) {
   try {
     if (request.path === "capture/prepare") {
       await disposeCapture(c);
-      const identity = await currentCaptureIdentity(c);
+      const identity = await currentCaptureIdentity(c, request.viewer);
       if (!identity || identity.viewer !== request.viewer) return {error: "account"};
       const s = new BrowserCapture(c, request, currentCaptureIdentity, renderCapture);
       if (!s.automatic && !(await s.inScope())) return captureResult({state: "failed", reason: "scope"});
@@ -375,7 +378,8 @@ async function captureCommand(c, request) {
       s.snapshot = null;
       return captureResult(result);
     }
-    return captureResult({state: s.state, reason: s.reason, stats: {...s.stats}});
+    return captureResult({state: s.state, reason: s.reason, stats: {...s.stats},
+      count: s.records.size, category: s.route?.category || ""});
   } catch {
     return {error: "tab"};
   }
