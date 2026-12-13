@@ -34,7 +34,7 @@ class Protocol(unittest.TestCase):
         )
 
     def pair(self):
-        pair = self.send("/pair")
+        pair = self.send("/pair", {"protocol": bridge.PROTOCOL})
         self.assertEqual(pair.status_code, 200)
         self.token = pair.json()["token"]
 
@@ -65,11 +65,21 @@ class Protocol(unittest.TestCase):
             self.assertEqual(result.result(timeout=3), (429, "45", [], True))
             self.assertEqual(self.send("/result", body).status_code, 409)
 
+    def test_opaque_redirect_preserves_unknown_status(self):
+        self.pair()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(self.b.request, "document/identity", False, {}, None)
+            cmd = self.send("/poll").json()["request"]
+            self.assertEqual(self.send("/result", {
+                "id": cmd["id"], "status": 0, "redirect": True, "json": False
+            }).status_code, 200)
+            self.assertEqual(result.result(timeout=3), (0, "", None, False))
+
     def test_cancel_retires_connection(self):
         self.pair()
         stop = threading.Event()
         with ThreadPoolExecutor(max_workers=1) as pool:
-            result = pool.submit(self.b.request, "accounts/current_user/", False, {}, stop)
+            result = pool.submit(self.b.request, "document/identity", False, {}, stop)
             cmd = self.send("/poll").json()["request"]
             stop.set()
             with self.assertRaises(bridge.PacingCancelled):
@@ -81,6 +91,7 @@ class Protocol(unittest.TestCase):
             ("accounts/logout/", True), ("friendships/create/12/", True),
             ("https://other.test/", False), ("../accounts/current_user/", False),
             ("clips/user/", False), ("feed/reels_media/", True),
+            ("accounts/current_user/", False), ("document/identity", True),
         ]:
             with self.subTest(path=path, post=post):
                 self.assertFalse(bridge.allowed(path, post))
@@ -88,6 +99,12 @@ class Protocol(unittest.TestCase):
                     self.b.request(path, post, {}, None)
         self.assertTrue(bridge.allowed("clips/user/", True))
         self.assertTrue(bridge.allowed("feed/reels_media/", False))
+
+    def test_stale_extension_rejected_before_connection(self):
+        self.assertEqual(self.send("/pair", {"protocol": 1}).status_code, 409)
+        self.assertIsNone(self.b.session)
+        with self.assertRaisesRegex(bridge.BridgeError, "Reload the unpacked"):
+            self.b.pair(lambda _: None, None)
 
     def test_pair_expiry_and_stop(self):
         self.b.pair_deadline = time.monotonic() - 1
@@ -103,7 +120,7 @@ class Protocol(unittest.TestCase):
 class Client(unittest.TestCase):
     def setUp(self):
         self.transport = Mock()
-        self.transport.request.return_value = (200, "", {"user": {"pk": "9"}}, True)
+        self.transport.request.return_value = (200, "", {"source": "document", "viewer": "9"}, True)
         self.pacer = Mock()
         p = patch.object(api, "PACER", self.pacer)
         p.start()
@@ -123,23 +140,53 @@ class Client(unittest.TestCase):
         self.transport.request.assert_called_with(
             "users/web_profile_info/", False, {"username": "example"}, None, "9"
         )
-        self.assertEqual(self.pacer.wait.call_count, 2)
+        self.assertEqual(self.pacer.wait.call_count, 1)
+        self.assertEqual(self.transport.request.call_args_list[0].args,
+                         ("document/identity", False, {}, None, ""))
         with self.assertRaises(api.Error):
             self.c.share(api.WEB + "share/p/ABC/")
         with self.assertRaises(api.Error):
             with self.c.request(api.WEB):
                 pass
 
+    def test_identity_fails_closed(self):
+        for data in ({"viewer": "9"}, {"source": "document", "viewer": "0"},
+                     {"source": "document", "viewer": 9}, {"source": "document", "viewer": "123x"}):
+            self.transport.request.return_value = (200, "", data, True)
+            with self.assertRaisesRegex(api.Intervention, "Could not establish"):
+                self.c.validate()
+            self.assertEqual(self.c.viewer, "")
+        self.assertEqual(self.pacer.wait.call_count, 0)
+        self.assertTrue(all(call.args[0] == "document/identity"
+                            for call in self.transport.request.call_args_list))
+
     def test_rate_limit_and_non_json(self):
         for response, expected in [
             ((429, "45", [], True), "rate limit"),
-            ((200, "", None, False), "web page"),
+            ((200, "", None, False), "non-JSON"),
             ((401, "", {}, True), "sign-in"),
         ]:
             self.transport.request.return_value = response
             with self.assertRaisesRegex(api.Intervention, expected):
                 self.c.api("feed/reels_media/", reel_ids="57")
         self.pacer.record_response.assert_called()
+
+    def test_diagnostics_distinguish_redirect_and_http_401(self):
+        self.c.validate()
+        self.transport.request.return_value = (0, "", None, False)
+        with self.assertRaisesRegex(api.Intervention, r"users/web_profile_info/.*redirect.*status.*hidden") as exc:
+            self.c.profile("example")
+        self.assertNotIn("401", str(exc.exception))
+        self.pacer.record_response.assert_not_called()
+        self.transport.request.return_value = (401, "", {"message": "login_required"}, True)
+        with self.assertRaisesRegex(api.Intervention, r"users/web_profile_info/.*HTTP 401, JSON.*sign-in requirement"):
+            self.c.profile("example")
+        self.assertEqual(self.c.viewer, "9")
+        self.transport.request.return_value = (403, "", {"message": "private"}, True)
+        with self.assertRaisesRegex(api.Error, r"feed/user/<id>/.*HTTP 403") as exc:
+            self.c.api("feed/user/123456/", max_id="secret-cursor")
+        self.assertNotIn("123456", str(exc.exception))
+        self.assertNotIn("secret-cursor", str(exc.exception))
 
 
 @unittest.skipUnless(os.environ.get("COPPERMINER_TEST_BROWSER") == "1",
@@ -158,6 +205,8 @@ class BrowserIntegration(unittest.TestCase):
         self.assertNotIn("externally_connectable", manifest)
         logs = []
         calls = []
+        redirect_metadata = False
+        bootstrap_id = "9"
         with tempfile.TemporaryDirectory() as profile, sync_playwright() as pw:
             context = pw.chromium.launch_persistent_context(
                 profile, channel="chromium", headless=True,
@@ -169,17 +218,31 @@ class BrowserIntegration(unittest.TestCase):
                     from urllib.parse import urlsplit
                     path = urlsplit(r.request.url).path
                     if path == "/":
+                        bootstrap = json.dumps({"define": [
+                            ["PolarisViewer", [], {"id": bootstrap_id,
+                              "data": {"id": bootstrap_id, "username": "viewer"}}, 270],
+                            ["XIGSharedData", [], {"native": {"config": {"viewerId": bootstrap_id}}}, 271],
+                            ["CurrentUserInitialData", [], {"IG_USER_EIMU": "123456"}, 272],
+                            ["OtherProfile", [], {"id": "57"}, 1],
+                        ]})
                         r.fulfill(status=200, content_type="text/html",
-                                  body="<html><title>Synthetic Instagram</title><body>Fixture</body></html>")
+                                  body="<html><title>Synthetic Instagram</title><body>Fixture"
+                                       '<script type="application/json">' + bootstrap + "</script></body></html>")
                         return
                     calls.append((path, r.request.method, r.request.all_headers()))
                     if path == "/api/v1/accounts/current_user/":
-                        data = {"user": {"pk": "9"}}
+                        # The legacy account endpoint is unavailable even
+                        # when the document is signed in.
+                        r.fulfill(status=302, headers={"Location": api.WEB})
+                        return
                     elif path == "/api/v1/users/web_profile_info/":
                         data = {"data": {"user": {"pk": "57", "username": "example"}}}
                     elif path == "/api/v1/highlights/57/highlights_tray/":
                         data = {"tray": [{"id": "highlight:11", "title": "Travel"}]}
                     elif path == "/api/v1/feed/reels_media/":
+                        if redirect_metadata:
+                            r.fulfill(status=302, headers={"Location": api.WEB})
+                            return
                         data = {"status": "ok", "reels_media": []}
                     else:
                         r.fulfill(status=404, content_type="application/json", body="{}")
@@ -234,7 +297,31 @@ class BrowserIntegration(unittest.TestCase):
                         self.assertTrue(calls)
                         self.assertTrue(all("sessionid=synthetic-only" in h.get("cookie", "") for _, _, h in calls))
                         self.assertNotIn("synthetic-only", "\n".join(logs))
-                        helper.locator("#disconnect").click()
+                        self.assertNotIn("/api/v1/accounts/current_user/", [p for p, _, _ in calls])
+                        redirect_metadata = True
+                        future = pool.submit(stories)
+                        deadline = time.monotonic() + 15
+                        while not future.done() and time.monotonic() < deadline:
+                            helper.wait_for_timeout(50)
+                        with self.assertRaisesRegex(api.Intervention, "redirect.*status.*hidden") as exc:
+                            future.result(timeout=1)
+                        self.assertNotIn("401", str(exc.exception))
+                        self.assertNotIn("/accounts/login/", [p for p, _, _ in calls])
+                        redirect_metadata = False
+                        # A stale/mismatched cookie cannot validate a
+                        # different account or trigger a metadata request.
+                        context.add_cookies([{
+                            "name": "ds_user_id", "value": "8", "domain": ".instagram.com",
+                            "path": "/", "secure": True,
+                        }])
+                        count = len(calls)
+                        future = pool.submit(stories)
+                        deadline = time.monotonic() + 15
+                        while not future.done() and time.monotonic() < deadline:
+                            helper.wait_for_timeout(50)
+                        with self.assertRaisesRegex(api.Intervention, "No matching signed-in account"):
+                            future.result(timeout=1)
+                        self.assertEqual(len(calls), count)
                     finally:
                         stop.set()
                         bridge.disconnect()

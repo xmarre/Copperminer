@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Copperminer Instagram Connection",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "description": "Connect a selected, already signed-in Instagram tab to Copperminer on this computer.",
   "permissions": [
     "scripting"
