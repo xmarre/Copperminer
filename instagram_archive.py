@@ -114,6 +114,9 @@ def check_access(c, user):
 def discover(url, log, stop=None, source="", polite=False):
     kind, value, detail = parse(url)
     with job("" if kind == "Direct" else source, log, stop, polite) as c:
+        if getattr(c, "capture_mode", False) is True:
+            from instagram_capture import discover_capture
+            return discover_capture(c, url, kind, value, detail)
         if kind == "Share":
             kind, value, detail = parse(c.share(url))
         if not c.viewer and (
@@ -480,7 +483,12 @@ class Archive:
                 )
             except Expired:
                 self.c.log("Refreshing expired media URL.")
-                if category in ("Stories", "Highlights"):
+                if self.plan.get("capture"):
+                    from instagram_capture import refresh_captured
+                    if not self.plan.get("automatic"):
+                        raise Error("Captured media URL expired. Enable automatic navigation or capture the target again.") from None
+                    fresh = refresh_captured(self.c, self.plan, category, key, post)
+                elif category in ("Stories", "Highlights"):
                     reel = (
                         "highlight:" + key
                         if category == "Highlights"
@@ -567,7 +575,13 @@ class Archive:
 
     def batches(self, category, key):
         p = self.plan
-        if category == "Direct":
+        if p.get("capture"):
+            from instagram_capture_index import CaptureIndex
+            if isinstance(p["captured"], CaptureIndex):
+                yield from p["captured"].batches(category + ":" + key)
+            else:
+                yield p["captured"][category + ":" + key]
+        elif category == "Direct":
             url = p["value"]
             yield [dict(pk=str(int(digest(urlsplit(url).path), 16)), direct=url)]
         elif p["kind"] == "Post":
@@ -610,7 +624,8 @@ class Archive:
             if not post.get("code"):
                 raise Error("Missing public post code.")
             post = self.c.post(post["code"])
-        elif category in ("Posts", "Reels", "Tagged") and post.get("code"):
+        elif (not self.plan.get("capture")
+              and category in ("Posts", "Reels", "Tagged") and post.get("code")):
             # Some feed responses contain only the cover or a partial carousel.
             children = post.get("carousel_media") or [post]
             if (
@@ -632,13 +647,35 @@ class Archive:
                 for i in children
             ):
                 post = self.c.post(post["code"])
+        detail_failure = False
+        if (self.plan.get("capture") and self.plan.get("automatic")
+                and category in ("Posts", "Reels", "Tagged") and not post.get("_capture_detail")):
+            from instagram_capture import refresh_captured
+            from instagram_capture_index import merge_media
+            from instagram_api import Unavailable
+            try:
+                fresh = refresh_captured(self.c, self.plan, category, key, post)
+                post = merge_media(post, fresh)
+                from instagram_capture_index import CaptureIndex
+                index_store = self.plan["captured"]
+                if isinstance(index_store, CaptureIndex):
+                    index_store.update_detail(category + ":" + key, post)
+            except Unavailable:
+                if post.get("_capture_incomplete"):
+                    raise Error("Incomplete media could not be resolved on its detail page.") from None
+                detail_failure = True
+                self.c.log("Detail metadata unavailable. Retaining offered collection representation; quality is unverified.")
         if pk(post) != pid:
             raise Error("Instagram post changed.")
+        if post.get("_capture_incomplete"):
+            raise Error("Incomplete captured media. Enable automatic navigation to resolve it.")
         items = parts(post)
         before = self.skipped
         for i, item in enumerate(items, 1):
             check(self.c.stop)
             self.store(folder, category, key, name, post, item, i)
+        if detail_failure:
+            raise Error("Detail acquisition incomplete; available representation retained.")
         if public and before == self.skipped:
             self.db.execute(
                 "insert or replace into posts values(?,?,?)",
@@ -650,7 +687,7 @@ class Archive:
         c, p = self.c, self.plan
         user = p.get("user")
         c.log("Instagram · " + (name or category))
-        sync = category == "Posts" and p["kind"] == "Profile"
+        sync = category == "Posts" and p["kind"] == "Profile" and not p.get("capture")
         prior = []
         if sync:
             scan = f"{c.scope}:{pk(user)}:{self.minimum}:{self.sidecars}"
@@ -679,14 +716,18 @@ class Archive:
             self.db.execute("delete from scans where id=?", (scan,))
             self.db.commit()
         head, window, seen = [], [], set()
+        captured_index = p.get("capture") and hasattr(p.get("captured"), "batches")
+        count = 0
         failures = 0
         for batch in self.batches(category, key):
             for post in batch:
                 check(c.stop)
                 pid = pk(post)
-                if pid in seen:
-                    continue
-                seen.add(pid)
+                if not captured_index:
+                    if pid in seen:
+                        continue
+                    seen.add(pid)
+                count += 1
                 try:
                     self.entry(post, category, key, name, user, sync)
                 except Intervention:
@@ -705,13 +746,13 @@ class Archive:
                         )
                         break
             c.log(
-                f"{category} · {len(seen)} entries · {self.saved} saved, {self.reused} reused, {self.skipped} filtered"
+                f"{category} · {count} entries · {self.saved} saved, {self.reused} reused, {self.skipped} filtered"
             )
             if prior and window == prior and len(prior) == 12:
                 break
         if failures:
             raise Error(f"{failures} incomplete entries.")
-        if not seen:
+        if not count:
             c.log("Empty collection.")
         if sync and len(head) == 12:
             self.db.execute(
@@ -744,7 +785,10 @@ def download(
         with job("" if plan["kind"] == "Direct" else source, log, stop, polite) as c:
             if c.scope != plan["scope"]:
                 raise Error("Instagram account changed. Discover again.")
-            if "user" in plan:
+            if plan.get("capture"):
+                if getattr(c, "capture_mode", False) is not True:
+                    raise Error("Select Browser capture to download captured media.")
+            elif "user" in plan:
                 current = c.profile(plan["user"]["username"])
                 if pk(current) != pk(plan["user"]):
                     raise Error("Instagram profile identity changed. Discover again.")
@@ -768,6 +812,10 @@ def download(
                     raise Error(
                         f"{failed} Instagram collections incomplete. Completed files retained."
                     )
+                if plan.get("capture"):
+                    log(f"Captured media processed. {archive.saved} saved, {archive.reused} reused, "
+                        f"{archive.skipped} filtered. Full collection coverage is not established.")
+                    return
                 if plan.get("incomplete"):
                     log("Selected albums processed. Profile discovery remains incomplete.")
                     return

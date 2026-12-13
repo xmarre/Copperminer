@@ -101,6 +101,9 @@ class Protocol(unittest.TestCase):
         self.assertTrue(bridge.allowed("clips/user/", True))
         self.assertTrue(bridge.allowed("feed/reels_media/", False))
         self.assertTrue(bridge.allowed("document/profile", False))
+        self.assertTrue(bridge.allowed("capture/prepare", False))
+        self.assertTrue(bridge.allowed("capture/status", False))
+        self.assertFalse(bridge.allowed("capture/prepare", True))
 
     def test_stale_extension_rejected_before_connection(self):
         self.assertEqual(self.send("/pair", {"protocol": 1}).status_code, 409)

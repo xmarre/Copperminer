@@ -5,6 +5,8 @@ import http.cookiejar
 import json
 import os
 import re
+import secrets
+import time
 import warnings
 from contextlib import contextmanager
 from pathlib import Path
@@ -313,7 +315,8 @@ def classify(response, data=None, media=False, browser=False):
 class Client:
     def __init__(self, source, log, stop, polite=False):
         self.bridge = None
-        if source == instagram_bridge.SOURCE:
+        self.capture_mode = source == instagram_bridge.CAPTURE_SOURCE
+        if self.capture_mode or source == instagram_bridge.SOURCE:
             try:
                 self.bridge = instagram_bridge.connect(log, stop)
             except instagram_bridge.BridgeError as exc:
@@ -426,6 +429,8 @@ class Client:
             self.log(f"Transient Instagram connection error. Retry {attempt + 1}/2.")
 
     def browser_api(self, path, post, params):
+        if self.capture_mode:
+            raise Error("Browser capture cannot issue Instagram metadata requests.")
         if not instagram_bridge.allowed(path, post):
             raise Error("This operation is not supported by the browser connection.")
         url = WEB + "api/v1/" + path
@@ -538,6 +543,146 @@ class Client:
                 "No embedded Instagram data. Check sign-in, availability and access."
             )
         return result
+
+    def capture(self, kind, value, detail):
+        """Wait for browser capture using the connection's navigation consent."""
+        if not self.capture_mode or not self.viewer:
+            raise Error("Browser capture requires an identified Chrome account.")
+        if kind not in ("Profile", "Post", "Stories", "Highlights"):
+            raise Error("Open a profile, post, story or highlight in Chrome before capture.")
+        from instagram_capture_index import CaptureIndex
+        index = CaptureIndex()
+        job_id = secrets.token_hex(16)
+        retain_connection = False
+        handed_off = False
+        try:
+            def command(path, params):
+                try:
+                    status, _, data, is_json = self.bridge.request(
+                        path, False, dict(params, job=job_id), self.stop, self.viewer
+                    )
+                except instagram_bridge.BridgeError as exc:
+                    raise Intervention(str(exc)) from None
+                if status != 200 or not is_json or not isinstance(data, dict):
+                    raise Error("Invalid browser capture response. Reload the extension.")
+                return data
+
+            result = command("capture/prepare", {"kind": kind, "value": value, "detail": detail})
+            if result.get("state") != "ready":
+                raise Intervention("Select the exact target in Chrome before starting capture.")
+            automatic = result.get("automatic") is True
+            if automatic:
+                self.log("Automatic browser capture started. Keep the connected Chrome tab open.")
+            else:
+                self.log("Manual capture: click Start capture, browse the target, then Finish capture. "
+                         "Enable automatic navigation when connecting to avoid these steps.")
+            # No total-history size/time cap. Require real progress, not
+            # merely recurring responses. A manual capture has its own
+            # explicit bounded consent interval.
+            deadline = time.monotonic() + (180 if automatic else 900)
+            indexed = 0
+            last_category = ""
+            state = "ready"
+            progress = None
+            last_report = 0.0
+            while time.monotonic() < deadline:
+                check(self.stop)
+                result = command("capture/status", {"indexed": indexed})
+                new_state = result.get("state")
+                if new_state in ("recording", "finishing", "finished"):
+                    records = result.get("records", [])
+                    if (not isinstance(records, list) or len(records) > 5000 or
+                            (records and result.get("viewer") != self.viewer)):
+                        raise Error("Invalid browser capture batch.")
+                    inserted = index.add(records)
+                    indexed += inserted
+                    category = result.get("category", "")
+                    if automatic and (inserted or category != last_category or new_state != state):
+                        deadline = time.monotonic() + 180
+                        last_category = category
+                if new_state in ("finished", "failed"):
+                    stats = result.get("stats")
+                    fields = ("responses", "bodies", "roots", "bootstrap", "candidates", "normalized")
+                    if isinstance(stats, dict) and all(type(stats.get(key)) is int and
+                            0 <= stats[key] <= 10**9 for key in fields):
+                        self.log("Capture diagnostics: " + ", ".join(
+                            f"{key}={stats[key]}" for key in fields))
+                if new_state == "finished":
+                    retain_connection = True
+                    result.pop("records", None)
+                    result["index"] = index
+                    handed_off = True
+                    return result
+                if new_state == "failed":
+                    reason = result.get("reason")
+                    # An ordinary empty result is not an account or
+                    # transport failure. Keep the consent session so another
+                    # profile can be tried without pairing again.
+                    retain_connection = automatic and reason in ("empty", "cancelled")
+                    messages = {
+                        "scope": "The selected tab left the capture target.",
+                        "account": "Chrome account identity changed or could not be verified.",
+                        "limit": "Capture reached its response or memory limit.",
+                        "conflict": "Instagram returned conflicting detail metadata. Capture stopped.",
+                        "debugger": "Chrome could not keep the capture connection. Close DevTools for that tab and reconnect.",
+                        "empty": "No supported media metadata was captured from the target.",
+                        "navigation": "Instagram did not finish loading the requested page. Check the selected tab.",
+                        "cancelled": "Browser capture cancelled.",
+                        "rejected": "Instagram rejected a metadata request during capture. Capture stopped; resolve access or rate-limit requirements in Chrome.",
+                    }
+                    message = messages.get(reason, "Browser capture failed. Reconnect and try again.")
+                    if automatic and reason == "empty":
+                        raise Unavailable(message)
+                    raise Intervention(message)
+                if new_state not in ("ready", "recording", "finishing"):
+                    raise Error("Invalid browser capture state.")
+                if new_state != state and new_state == "recording":
+                    self.log("Browser capture running." if automatic else
+                             "Browser capture running. Browse the target in Chrome; finish in the extension.")
+                category, count = result.get("category"), result.get("count")
+                if (automatic and new_state == "recording" and
+                        category in ("Posts", "Reels", "Tagged", "Stories", "Highlights") and
+                        type(count) is int and 0 <= count <= 10**9):
+                    now = time.monotonic()
+                    if progress is None or progress[0] != category or (
+                            progress[1] != count and now - last_report >= 10):
+                        self.log(f"Browser capture · {category} · {count} entries collected")
+                        progress, last_report = (category, count), now
+                state = new_state
+                if self.stop is not None:
+                    self.stop.wait(0.7)
+                else:
+                    time.sleep(0.7)
+            self.log("Browser capture stopped after a period without progress.")
+            raise PacingCancelled("Browser capture stopped after a period without progress.")
+        except PacingCancelled:
+            try:
+                status, _, data, is_json = self.bridge.request(
+                    "capture/cancel", False, {"job": job_id}, None, self.viewer
+                )
+                retain_connection = (status == 200 and is_json and isinstance(data, dict)
+                                     and data.get("state") in ("cancelled", "finished"))
+                if retain_connection and data.get("state") == "finished":
+                    records = data.get("records")
+                    if (data.get("viewer") != self.viewer or not isinstance(records, list)
+                            or len(records) > 5000):
+                        retain_connection = False
+                        raise Error("Invalid cancelled capture result.")
+                    index.add(records)
+                    data.pop("records", None)
+                    data["index"] = index
+                    self.log("Capture stopped. Retaining verified entries from the interrupted scan.")
+                    handed_off = True
+                    return data
+            except instagram_bridge.BridgeError:
+                pass
+            raise
+        finally:
+            if not handed_off:
+                index.close()
+            if not retain_connection:
+                # The extension detaches when its next local poll fails.
+                instagram_bridge.disconnect()
 
     def browser_profile(self, name):
         """Read a matching profile from the authorized, selected document."""
