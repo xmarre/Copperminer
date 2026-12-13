@@ -210,8 +210,10 @@ recover an expired signature or identify a higher-quality alternative.
 1. Choose a session in the Instagram row. Use **Public** for visible public
    posts and profiles. Sign in for stories, highlights, tagged posts and the
    separate Reels feed. Instagram can require sign-in for public pages too.
-2. Select **Discover Galleries**. Profile discovery lists the collections and
-   individual highlights. Use **Select All** or select the albums you want.
+2. Select **Discover Galleries**. Public profile discovery offers Posts and
+   Profile Pictures; authenticated discovery also lists the separate Reels and
+   Tagged feeds, Stories and individual highlights. Use **Select All** or select
+   the albums you want.
    The Posts feed includes pinned and collaboration posts that Instagram returns.
 3. Choose an output folder and start the download. Copperminer processes active
    stories first, then highlights, profile pictures and the selected feeds.
@@ -386,7 +388,7 @@ Download the versioned `Copperminer-v<version>.zip` from [Releases](https://gith
 1. Install Python 3.10 or newer. [Download here.](https://www.python.org/downloads/)
 2. Clone or download this repository.
 3. On Windows, run `setup_gallery_ripper.bat` to set up everything. Launch with `start_gallery_ripper.bat`.
-   To update later, either run `update_gallery_ripper.bat` or click **Update from Git** inside the app.
+   To update later, either run `update_gallery_ripper.bat` or click **Update from Git** inside the app. The in-app updater checks and installs the requirements with the running Python interpreter before restarting. Retry the update if dependency installation fails.
 4. On other platforms, follow these manual steps:
 
    Create and activate a virtual environment:

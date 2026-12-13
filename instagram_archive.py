@@ -115,6 +115,11 @@ def discover(url, log, stop=None, source="", polite=False):
     with job("" if kind == "Direct" else source, log, stop, polite) as c:
         if kind == "Share":
             kind, value, detail = parse(c.share(url))
+        if not c.viewer and (
+            kind in ("Stories", "Highlights")
+            or (kind == "Profile" and detail in ("reels", "tagged"))
+        ):
+            raise Intervention("Sign in to retrieve this Instagram collection.")
         plan = {
             "kind": kind,
             "value": value,
@@ -159,13 +164,16 @@ def discover(url, log, stop=None, source="", polite=False):
                 add(detail.title())
             else:
                 for category in (
-                    "Stories",
-                    "Posts",
-                    "Reels",
-                    "Tagged",
-                    "Profile Pictures",
+                    ("Stories", "Posts", "Reels", "Tagged", "Profile Pictures")
+                    if c.viewer else ("Posts", "Profile Pictures")
                 ):
                     add(category)
+                if not c.viewer:
+                    log(
+                        "Public session. Sign in for stories, highlights, tagged posts and the separate Reels feed."
+                    )
+                    plan["incomplete"] = False
+                    return tree
                 group = dict(
                     name="Highlights", type="category", url="ig:highlights", albums=[]
                 )
@@ -185,31 +193,23 @@ def discover(url, log, stop=None, source="", polite=False):
                         )
 
                 try:
-                    if c.viewer:
-                        cursors = set()
-                        cursor = None
-                        while True:
-                            data = c.api(
-                                f"highlights/{uid}/highlights_tray/", max_id=cursor
-                            )
-                            for row in sequence(data, "tray"):
-                                add_highlight(row)
-                            if not data.get("more_available"):
-                                break
-                            cursor = data.get("next_max_id")
-                            if not cursor or str(cursor) in cursors:
-                                raise Error("Partial Instagram highlight list.")
-                            cursors.add(str(cursor))
-                    else:
-                        data = user.get("lox_highlights_connection") or {}
-                        for edge in sequence(data, "edges"):
-                            add_highlight(
-                                edge.get("node") if isinstance(edge, dict) else None
-                            )
-                        if (data.get("page_info") or {}).get("has_next_page"):
-                            raise Error(
-                                "Public highlight list truncated. Sign in for the full list."
-                            )
+                    cursors = set()
+                    cursor = None
+                    while True:
+                        data = c.api(
+                            f"highlights/{uid}/highlights_tray/", max_id=cursor
+                        )
+                        for row in sequence(data, "tray"):
+                            add_highlight(row)
+                        more = data.get("more_available", False)
+                        if not isinstance(more, bool):
+                            raise Error("Malformed Instagram highlight pagination.")
+                        if not more:
+                            break
+                        cursor = data.get("next_max_id")
+                        if not isinstance(cursor, (str, int)) or not cursor or str(cursor) in cursors:
+                            raise Error("Partial Instagram highlight list.")
+                        cursors.add(str(cursor))
                     if not group["albums"]:
                         log("No highlights listed.")
                 except Error as exc:
@@ -225,10 +225,6 @@ def discover(url, log, stop=None, source="", polite=False):
                         )
                 if group["albums"]:
                     tree["children"].append(group)
-                if not c.viewer:
-                    log(
-                        "Public session. Sign in for stories, highlights, tagged posts and the separate Reels feed."
-                    )
         plan["incomplete"] = tree.get("incomplete", False)
         return tree
 
@@ -707,36 +703,41 @@ def download(
         raise Intervention(
             plan["blocked"] + " Run Discover Galleries again before downloading."
         )
-    with job("" if plan["kind"] == "Direct" else source, log, stop, polite) as c:
-        if c.scope != plan["scope"]:
-            raise Error("Instagram account changed. Discover again.")
-        if "user" in plan:
-            current = c.profile(plan["user"]["username"])
-            if pk(current) != pk(plan["user"]):
-                raise Error("Instagram profile identity changed. Discover again.")
-            check_access(c, current)
-            plan = dict(plan, user=current)
-        root = (Path(output) / "Instagram").resolve()
-        with closing(database(root)) as db:
-            archive = Archive(c, db, root, plan, minimum, sidecars, quick)
-            jobs = [plan["albums"][handle] for _, handle, _ in selected]
-            failed = 0
-            for args in sorted(jobs, key=lambda a: (PRIORITY.index(a[0]), a[1])):
-                check(stop)
-                try:
-                    archive.collection(*args)
-                except Intervention:
-                    raise
-                except Error as e:
-                    log(f"{args[0]} incomplete. {e}")
-                    failed += 1
-            if failed:
-                raise Error(
-                    f"{failed} Instagram collections incomplete. Completed files retained."
+    original_plan = plan
+    try:
+        with job("" if plan["kind"] == "Direct" else source, log, stop, polite) as c:
+            if c.scope != plan["scope"]:
+                raise Error("Instagram account changed. Discover again.")
+            if "user" in plan:
+                current = c.profile(plan["user"]["username"])
+                if pk(current) != pk(plan["user"]):
+                    raise Error("Instagram profile identity changed. Discover again.")
+                check_access(c, current)
+                plan = dict(plan, user=current)
+            root = (Path(output) / "Instagram").resolve()
+            with closing(database(root)) as db:
+                archive = Archive(c, db, root, plan, minimum, sidecars, quick)
+                jobs = [plan["albums"][handle] for _, handle, _ in selected]
+                failed = 0
+                for args in sorted(jobs, key=lambda a: (PRIORITY.index(a[0]), a[1])):
+                    check(stop)
+                    try:
+                        archive.collection(*args)
+                    except Intervention:
+                        raise
+                    except Error as e:
+                        log(f"{args[0]} incomplete. {e}")
+                        failed += 1
+                if failed:
+                    raise Error(
+                        f"{failed} Instagram collections incomplete. Completed files retained."
+                    )
+                if plan.get("incomplete"):
+                    log("Selected albums processed. Profile discovery remains incomplete.")
+                    return
+                log(
+                    f"Instagram finished. {archive.saved} saved, {archive.reused} reused, {archive.skipped} filtered."
                 )
-            if plan.get("incomplete"):
-                log("Selected albums processed. Profile discovery remains incomplete.")
-                return
-            log(
-                f"Instagram finished. {archive.saved} saved, {archive.reused} reused, {archive.skipped} filtered."
-            )
+    except Intervention as exc:
+        original_plan["blocked"] = str(exc)
+        raise

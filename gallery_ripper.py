@@ -5580,7 +5580,11 @@ class GalleryRipperApp(tb.Window):
         self.thread_safe_log("Browser support installed.")
 
     def instagram_source(self, url):
-        if not instagram_api.matches(url) or self.ig_mode.get() == "Public":
+        if (
+            not instagram_api.matches(url)
+            or instagram_api.cdn(instagram_api.normalize(url))
+            or self.ig_mode.get() == "Public"
+        ):
             return ""
         if self.ig_mode.get() == "Cookie file":
             if not self.ig_file:
@@ -5983,15 +5987,30 @@ class GalleryRipperApp(tb.Window):
             )
             self.log(result.stdout)
             if result.stderr:
-                self.log("Error during git pull:\n" + result.stderr)
+                self.log(result.stderr)
+            if result.returncode:
+                raise RuntimeError("Git pull failed. Resolve the error and retry.")
             new_commit = subprocess.check_output(
                 ["git", "rev-parse", "HEAD"], cwd=repo_dir, text=True
             ).strip()
+            # Retry dependency installation even if a previous pull succeeded
+            # but installation failed. Use the running application's interpreter.
+            self.log("Checking application dependencies...")
+            install = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-r", "requirements.txt"],
+                cwd=repo_dir, capture_output=True, text=True, timeout=600,
+            )
+            if install.stdout:
+                self.log(install.stdout)
+            if install.stderr:
+                self.log(install.stderr)
+            if install.returncode:
+                raise RuntimeError("Dependency installation failed. Retry Update from Git before restarting.")
             if prev_commit != new_commit:
                 self.log("Update applied! Restarting app...")
-                self.restart_app()
             else:
-                self.log("No updates found. App is up to date.")
+                self.log("App is up to date. Dependencies checked; restarting app...")
+            self.restart_app()
         except Exception as e:
             self.log(f"Update failed: {e}")
             messagebox.showerror("Update failed", str(e))

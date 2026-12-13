@@ -171,10 +171,12 @@ def browser_login(log, stop):
                 "Cannot start the dedicated Instagram profile. Check Chrome or Edge and close any open Copperminer sign-in window."
             )
         try:
+            check(stop)
             page = context.pages[0] if context.pages else context.new_page()
             log(
                 "Complete Instagram sign-in and verification in the browser. Use Stop to cancel."
             )
+            check(stop)
             page.goto(WEB, wait_until="domcontentloaded")
             while not page.is_closed():
                 check(stop)
@@ -407,6 +409,7 @@ class Client:
                     "Instagram returned a web page. Check sign-in and verification."
                 ) from None
             if not isinstance(data, dict):
+                classify(r)
                 raise Error("Invalid Instagram response.")
             classify(r, data)
             return data
