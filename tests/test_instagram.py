@@ -113,6 +113,41 @@ class Transport(unittest.TestCase):
             json.loads(self.c.api.call_args.kwargs["variables"])["id"], "page"
         )
 
+    def test_browser_profile_and_stop(self):
+        with (
+            tempfile.TemporaryDirectory() as d,
+            patch.dict(os.environ, LOCALAPPDATA=d),
+            patch("playwright.sync_api.sync_playwright") as driver,
+        ):
+            context = driver.return_value.__enter__.return_value.chromium.launch_persistent_context.return_value
+            page = Mock(url=api.WEB)
+            page.is_closed.return_value = False
+            context.pages = [page]
+            context.cookies.return_value = [
+                dict(name=k, value="7") for k in (*api.REQUIRED, "other")
+            ]
+            self.assertEqual(
+                set(api.browser_login(lambda _: None, None)), set(api.REQUIRED)
+            )
+            context.close.assert_called_once()
+            stop = threading.Event()
+            stop.set()
+            with self.assertRaises(api.PacingCancelled):
+                api.browser_login(lambda _: None, stop)
+
+    def test_profile_fallback_and_authenticated_post(self):
+        self.c.viewer = "9"
+        self.c.api = Mock(
+            side_effect=[
+                api.Unavailable(),
+                dict(users=[dict(user=USER)]),
+                dict(items=[photo(1)]),
+            ]
+        )
+        self.assertEqual(self.c.profile("example"), USER)
+        self.assertEqual(self.c.post("B"), photo(1))
+        self.c.api.assert_called_with("media/1/info/")
+
     def test_auth_and_rate(self):
         for status, data, expected in [
             (429, {}, "45"),
@@ -240,12 +275,27 @@ class Storage(unittest.TestCase):
             dict(url=CDN + "b", width=800, height=800, has_gain_map=True),
         ]
         self.assertEqual(media.choose(item)[0]["url"], CDN + "b")
-        data = jpeg() + b"hdrgm:Version" + jpeg()
+        buf = io.BytesIO()
+        Image.new("RGB", (32, 24)).save(
+            buf,
+            format="MPO",
+            icc_profile=b"test profile",
+            xmp=b'<rdf:Description hdrgm:Version="1.0"/>',
+            save_all=True,
+            append_images=[Image.new("RGB", (16, 12))],
+        )
+        data = buf.getvalue()
+        self.assertIn(b"MPF\x00", data)
+        self.assertEqual(data.count(b"\xff\xd8\xff"), 2)
         self.c.request.side_effect = lambda *a, **kw: stream(data)
         path = media.transfer(self.c, item, self.base, (0, 0))
         self.assertEqual(path.read_bytes(), data)
         with Image.open(path) as im:
             self.assertEqual(im.info["icc_profile"], b"test profile")
+        self.c.request.side_effect = lambda *a, **kw: stream(data[:-32])
+        with self.assertRaises(api.Error):
+            media.transfer(self.c, item, self.base, (0, 0))
+        self.assertEqual(path.read_bytes(), data)
 
     def test_broken_stream_cancel_and_filter(self):
         self.assertIsNone(media.transfer(self.c, photo(1), self.base, (100, 0)))
@@ -390,6 +440,33 @@ class Storage(unittest.TestCase):
         self.assertEqual(self.c.request.call_count, 14)
         run(False)
         self.assertEqual(self.c.request.call_count, 15)
+
+    def test_public_resume_avoids_detail_requests(self):
+        self.c.viewer = ""
+        self.c.pages = Mock(return_value=[[photo(1)]])
+        self.c.post = Mock(return_value=photo(1))
+        tree = archive.discover(ROOT, self.log.append)
+        albums = [a for a in select(tree) if a[0] == "Posts"]
+        for _ in range(2):
+            archive.download(
+                ROOT, albums, self.root, self.log.append, tree["_instagram"]
+            )
+        self.assertEqual(self.c.post.call_count, 1)
+        next(self.root.rglob("*.jpg")).unlink()
+        archive.download(ROOT, albums, self.root, self.log.append, tree["_instagram"])
+        self.assertEqual(self.c.post.call_count, 2)
+
+    def test_highlight_pages(self):
+        self.c.api.side_effect = [
+            dict(
+                tray=[{"id": "highlight:11", "title": "A"}],
+                more_available=True,
+                next_max_id="x",
+            ),
+            dict(tray=[{"id": "highlight:12", "title": "B"}]),
+        ]
+        tree = archive.discover(ROOT, self.log.append)
+        self.assertEqual(len(tree["children"][0]["albums"]), 2)
 
     def test_account_and_url_change(self):
         tree = archive.discover(ROOT, self.log.append)

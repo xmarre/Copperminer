@@ -218,6 +218,32 @@ def mux(video, audio, target, stop):
             raise Error("FFmpeg could not combine Instagram tracks.")
 
 
+def validate_auxiliary(image, path):
+    # Pillow treats an Ultra HDR file as a single JPEG. A successful base
+    # decode alone cannot detect a truncated second image.
+    if image.format == "MPO":
+        for index in range(1, image.n_frames):
+            image.seek(index)
+            image.load()
+    elif image.format == "JPEG" and "mpoffset" in image.info:
+        offset = image.info["mpoffset"]
+        metadata = image._getmp()
+        if not metadata:
+            raise Error("Invalid JPEG multi-picture index.")
+        with path.open("rb") as f:
+            for entry in metadata[45058][1:]:
+                start = offset + entry["DataOffset"]
+                end = start + entry["Size"]
+                if start < offset or end > path.stat().st_size or end - start < 4:
+                    raise Error("Incomplete auxiliary JPEG.")
+                f.seek(start)
+                if f.read(2) != b"\xff\xd8":
+                    raise Error("Invalid auxiliary JPEG.")
+                f.seek(end - 2)
+                if f.read(2) != b"\xff\xd9":
+                    raise Error("Incomplete auxiliary JPEG.")
+
+
 def inspect_file(path, video, has_audio, minimum):
     with path.open("rb") as f:
         header = f.read(12)
@@ -243,11 +269,16 @@ def inspect_file(path, video, has_audio, minimum):
         image.verify()
     with Image.open(path) as image:
         image.load()
+        validate_auxiliary(image, path)
     return ext if w >= minimum[0] and h >= minimum[1] else None
 
 
 def transfer(client, item, base, minimum):
     row, audio = choose(item)
+    if audio and not shutil.which("ffmpeg"):
+        raise Error(
+            "Install FFmpeg to preserve separate Instagram video and audio tracks."
+        )
     with TemporaryDirectory(dir=base.parent, prefix=".ig-") as tmp:
         path = Path(tmp) / "media"
         fetch(client, row, path)
@@ -259,12 +290,15 @@ def transfer(client, item, base, minimum):
             target = Path(tmp) / "joined.mp4"
             mux(path, sound, target, client.stop)
             path = target
-        ext = inspect_file(
-            path,
-            item.get("media_type") == 2 or bool(item.get("video_versions")),
-            audio or item.get("has_audio"),
-            minimum,
-        )
+        try:
+            ext = inspect_file(
+                path,
+                item.get("media_type") == 2 or bool(item.get("video_versions")),
+                audio or item.get("has_audio"),
+                minimum,
+            )
+        except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
+            raise Error("Invalid or truncated Instagram media.") from None
         if not ext:
             return None
         check(client.stop)

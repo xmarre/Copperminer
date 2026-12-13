@@ -78,8 +78,8 @@ def highlight_id(row):
 
 
 def discover(url, log, stop=None, source="", polite=False):
-    with job(source, log, stop, polite) as c:
-        kind, value, detail = parse(url)
+    kind, value, detail = parse(url)
+    with job("" if kind == "Direct" else source, log, stop, polite) as c:
         if kind == "Share":
             kind, value, detail = parse(c.share(url))
         plan = {
@@ -154,15 +154,28 @@ def discover(url, log, stop=None, source="", polite=False):
                 )
                 try:
                     if c.viewer:
-                        data = c.api(f"highlights/{uid}/highlights_tray/")
-                        rows = sequence(data, "tray")
-                        if data.get("more_available"):
-                            raise Error("Partial Instagram highlight list.")
+                        rows = []
+                        cursors = set()
+                        cursor = None
+                        while True:
+                            data = c.api(
+                                f"highlights/{uid}/highlights_tray/", max_id=cursor
+                            )
+                            rows.extend(sequence(data, "tray"))
+                            if not data.get("more_available"):
+                                break
+                            cursor = data.get("next_max_id")
+                            if not cursor or cursor in cursors:
+                                raise Error("Partial Instagram highlight list.")
+                            cursors.add(cursor)
                     else:
                         data = user.get("lox_highlights_connection") or {}
                         rows = [e["node"] for e in sequence(data, "edges")]
                         if (data.get("page_info") or {}).get("has_next_page"):
-                            raise Error("Partial public highlight list.")
+                            tree["incomplete"] = True
+                            log(
+                                "Public highlight list truncated. Sign in for the full list."
+                            )
                     for row in rows:
                         key = highlight_id(row)
                         add(
@@ -184,6 +197,7 @@ def discover(url, log, stop=None, source="", polite=False):
                     log(
                         "Public session. Sign in for stories, highlights, tagged posts and the separate Reels feed."
                     )
+        plan["incomplete"] = tree.get("incomplete", False)
         return tree
 
 
@@ -490,8 +504,6 @@ class Archive:
                 except Error as exc:
                     failures += 1
                     c.log(f"{category} entry {pid} incomplete. {exc}")
-                    if failures >= 3:
-                        raise Error("Repeated media failures. Retry this collection.")
                     continue
                 if sync and not (post.get("pinned_for_users") or post.get("is_pinned")):
                     if len(head) < 12:
@@ -533,7 +545,7 @@ def download(
 ):
     if not plan or plan["root"] != digest(url):
         raise Error("Instagram URL changed. Discover again.")
-    with job(source, log, stop, polite) as c:
+    with job("" if plan["kind"] == "Direct" else source, log, stop, polite) as c:
         if c.scope != plan["scope"]:
             raise Error("Instagram account changed. Discover again.")
         root = (Path(output) / "Instagram").resolve()
@@ -554,6 +566,9 @@ def download(
                 raise Error(
                     f"{failed} Instagram collections incomplete. Completed files retained."
                 )
+            if plan.get("incomplete"):
+                log("Selected albums processed. Profile discovery remains incomplete.")
+                return
             log(
                 f"Instagram finished. {archive.saved} saved, {archive.reused} reused, {archive.skipped} filtered."
             )

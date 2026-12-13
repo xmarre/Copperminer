@@ -4326,7 +4326,7 @@ def _rip_avpgalaxy_browser(selected_albums, output_root, log, stop_flag, min_wid
 def rip_galleries(selected_albums, output_root, log, root_url, quick_scan=True, mimic_human=False, stop_flag=None, workers=None, archive_data=None, min_width=0, min_height=0, avp_browser=False,
                   ig_plan=None, ig_source="", ig_sidecars=False):
     """Run one download job under its selected request-pacing policy."""
-    if instagram_api.matches(root_url) or any(row[1].startswith("ig:") for row in selected_albums):
+    if instagram_api.matches(root_url) or ig_plan is not None:
         return instagram_archive.download(
             root_url, selected_albums, output_root, log, ig_plan, ig_source,
             ig_sidecars, quick_scan, (min_width, min_height), stop_flag, mimic_human,
@@ -4643,7 +4643,7 @@ class GalleryRipperApp(tb.Window):
         self.ig_sidecars = tk.BooleanVar(value=False)
         ttk.Label(ig, text="Instagram session").pack(side="left")
         mode = ttk.Combobox(ig, textvariable=self.ig_mode, width=14, state="readonly",
-                            values=("Public", "Firefox", "Chrome", "Edge", "Cookie file"))
+                            values=("Public", "Browser login", "Firefox", "Chrome", "Edge", "Cookie file"))
         mode.pack(side="left", padx=5)
 
         def choose_cookies():

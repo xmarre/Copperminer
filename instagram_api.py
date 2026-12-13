@@ -2,10 +2,12 @@
 
 import hashlib
 import http.cookiejar
-import warnings
 import json
+import os
 import re
+import warnings
 from contextlib import contextmanager
+from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
 import requests
@@ -40,6 +42,10 @@ class Error(RuntimeError):
 
 
 class Intervention(Error):
+    pass
+
+
+class Unavailable(Error):
     pass
 
 
@@ -140,10 +146,70 @@ def sequence(obj, key):
     return obj[key]
 
 
-def cookies(source):
+def browser_login(log, stop):
+    """Use a dedicated local browser profile. The user completes sign-in in Chrome or Edge."""
+    from playwright.sync_api import Error as BrowserError
+    from playwright.sync_api import sync_playwright
+
+    home = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share")
+    folder = home / "Copperminer" / "instagram-browser"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with sync_playwright() as driver:
+        for channel in ("chrome", "msedge"):
+            try:
+                context = driver.chromium.launch_persistent_context(
+                    str(folder / channel),
+                    channel=channel,
+                    headless=False,
+                    accept_downloads=False,
+                )
+                break
+            except BrowserError:
+                check(stop)
+        else:
+            raise Intervention(
+                "Cannot start the dedicated Instagram profile. Check Chrome or Edge and close any open Copperminer sign-in window."
+            )
+        try:
+            page = context.pages[0] if context.pages else context.new_page()
+            log(
+                "Complete Instagram sign-in and verification in the browser. Use Stop to cancel."
+            )
+            page.goto(WEB, wait_until="domcontentloaded")
+            while not page.is_closed():
+                check(stop)
+                if urlsplit(page.url).hostname == "www.instagram.com" and not any(
+                    part in urlsplit(page.url).path
+                    for part in (
+                        "/challenge/",
+                        "/accounts/login",
+                        "/checkpoint/",
+                        "/two_factor/",
+                    )
+                ):
+                    values = {
+                        c["name"]: c["value"]
+                        for c in context.cookies([WEB])
+                        if c["name"] in COOKIE_NAMES
+                    }
+                    if all(values.get(k) for k in REQUIRED):
+                        return values
+                page.wait_for_timeout(500)
+            raise Intervention("Instagram sign-in window closed.")
+        finally:
+            context.close()
+
+
+REQUIRED = ("sessionid", "csrftoken", "ds_user_id")
+COOKIE_NAMES = {*REQUIRED, "mid", "ig_did", "rur", "datr"}
+
+
+def cookies(source, log=None, stop=None):
     if not source:
         return {}
     try:
+        if source == "browser login":
+            return browser_login(log, stop)
         if source in ("chrome", "firefox", "edge"):
             import browser_cookie3
 
@@ -159,20 +225,13 @@ def cookies(source):
             if (
                 c.domain.lstrip(".") in ("instagram.com", "www.instagram.com")
                 and not c.is_expired()
-                and c.name
-                in {
-                    "sessionid",
-                    "ds_user_id",
-                    "csrftoken",
-                    "mid",
-                    "ig_did",
-                    "rur",
-                    "datr",
-                }
+                and c.name in COOKIE_NAMES
             ):
                 if c.name in values and values[c.name] != c.value:
                     raise ValueError
                 values[c.name] = c.value
+    except (PacingCancelled, Intervention):
+        raise
     except Exception:
         raise Intervention(
             "Cannot import one Instagram account. Try a Netscape cookie file."
@@ -236,14 +295,14 @@ def classify(response, data=None, media=False):
     if status == 403 or "not authorized" in message or "private" in message:
         raise Error("Instagram access denied. Check account permissions.")
     if status in (404, 410):
-        raise Error("Instagram content unavailable or removed.")
+        raise Unavailable("Instagram content unavailable or removed.")
     if status != 200 or data.get("status") == "fail" or data.get("errors"):
         raise Error(f"Instagram request failed (HTTP {status}).")
 
 
 class Client:
     def __init__(self, source, log, stop, polite=False):
-        values = cookies(source)
+        values = cookies(source, log, stop)
         self.log, self.stop, self.polite = log, stop, polite
         self.web, self.files = PacedSession(), PacedSession()
         for session in (self.web, self.files):
@@ -264,7 +323,22 @@ class Client:
 
     def validate(self):
         if self.viewer:
-            data = self.api("accounts/current_user/", edit="true")
+            try:
+                data = self.api("accounts/current_user/", edit="true")
+            except Unavailable:
+                with self.request(WEB, headers=NAV) as response:
+                    html = response.text
+                # Only accept a signed-in home page with a matching viewer.
+                if '"DTSGInitialData"' not in html or not re.search(
+                    r'"(?:viewerId|viewer_id|IG_USER_ID)":"?'
+                    + re.escape(self.viewer)
+                    + r'(?=["},])',
+                    html,
+                ):
+                    raise Intervention(
+                        "Instagram could not validate the current account."
+                    )
+                data = {"user": {"pk": self.viewer}}
             if not data.get("user") or pk(data["user"]) != self.viewer:
                 raise Intervention(
                     "Cannot validate Instagram session. Reimport cookies."
@@ -315,7 +389,9 @@ class Client:
         csrf = self.web.cookies.get_dict().get("csrftoken")
         if csrf:
             headers["X-CSRFToken"] = csrf
-        if path == "graphql":
+        if path == "web/search/topsearch/":
+            url = WEB + path
+        elif path == "graphql":
             url = WEB + "api/graphql"
             headers["X-FB-LSD"] = params["lsd"]
         else:
@@ -374,11 +450,24 @@ class Client:
 
     def profile(self, name):
         if self.viewer:
-            user = (
-                self.api("users/web_profile_info/", username=name)
-                .get("data", {})
-                .get("user")
-            )
+            try:
+                user = (
+                    self.api("users/web_profile_info/", username=name).get("data") or {}
+                ).get("user")
+            except Unavailable:
+                user = None
+            if not user:
+                results = sequence(
+                    self.api("web/search/topsearch/", query=name), "users"
+                )
+                user = next(
+                    (
+                        r["user"]
+                        for r in results
+                        if r["user"]["username"].lower() == name.lower()
+                    ),
+                    None,
+                )
         else:
             user = self.page(name.lower() + "/", "xig_user_by_username")
         if not user or str(user.get("username", "")).lower() != name.lower():
@@ -482,8 +571,14 @@ class Client:
                 raise Error(
                     "Incomplete or cyclic Instagram pagination. Restart discovery."
                 )
-            if not more and nxt:
-                raise Error("Contradictory Instagram pagination response.")
+            if (
+                not more
+                and not cursor
+                and category == "Posts"
+                and (user.get("media_count") or user.get("all_media_count"))
+                and not items
+            ):
+                raise Error("Public timeline missing despite a nonempty profile.")
             yield items
             if not more:
                 return
