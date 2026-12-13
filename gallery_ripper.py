@@ -5653,7 +5653,10 @@ class GalleryRipperApp(tb.Window):
                 self.after(0, lambda results=self.yandex_results: self.show_yandex_preview(results))
             if tree_data.get("adapter") == "instagram":
                 status = "Highlight list incomplete." if tree_data.get("incomplete") else "Collections ready."
-                self.thread_safe_log(status + " Select albums to scan and download their media.")
+                if tree_data["_instagram"].get("blocked"):
+                    self.thread_safe_log("Collections retained. Resolve the Instagram restriction and rediscover before downloading.")
+                else:
+                    self.thread_safe_log(status + " Select albums to scan and download their media.")
             elif tree_data.get("incomplete"):
                 self.after(0, lambda: self.log(
                     "Discovery INCOMPLETE: unavailable categories are retained. "

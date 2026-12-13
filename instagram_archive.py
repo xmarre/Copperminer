@@ -79,6 +79,25 @@ def highlight_id(row):
     return pk({"pk": str(row.get("id") or row.get("pk")).split(":")[-1]})
 
 
+def check_access(c, user):
+    uid = pk(user)
+    if (
+        user.get("is_private")
+        and uid != c.viewer
+        and not (
+            user.get("followed_by_viewer")
+            or (user.get("friendship_status") or {}).get("following")
+        )
+    ):
+        if not c.viewer:
+            raise Intervention("Private profile. Sign in with an authorized account.")
+        if (
+            user.get("followed_by_viewer") is False
+            or (user.get("friendship_status") or {}).get("following") is False
+        ):
+            raise Error("Private profile. This account does not follow it.")
+
+
 def discover(url, log, stop=None, source="", polite=False):
     kind, value, detail = parse(url)
     with job("" if kind == "Direct" else source, log, stop, polite) as c:
@@ -119,25 +138,9 @@ def discover(url, log, stop=None, source="", polite=False):
         else:
             user = c.profile(value)
             uid = pk(user)
-            plan["user"] = user
+            plan["user"] = {"pk": uid, "username": user["username"]}
             tree["name"] = "@" + user["username"]
-            if (
-                user.get("is_private")
-                and uid != c.viewer
-                and not (
-                    user.get("followed_by_viewer")
-                    or (user.get("friendship_status") or {}).get("following")
-                )
-            ):
-                if not c.viewer:
-                    raise Intervention(
-                        "Private profile. Sign in with an authorized account."
-                    )
-                if (
-                    user.get("followed_by_viewer") is False
-                    or (user.get("friendship_status") or {}).get("following") is False
-                ):
-                    raise Error("Private profile. This account does not follow it.")
+            check_access(c, user)
             if kind == "Stories":
                 add("Stories", detail)
             elif detail:
@@ -154,45 +157,60 @@ def discover(url, log, stop=None, source="", polite=False):
                 group = dict(
                     name="Highlights", type="category", url="ig:highlights", albums=[]
                 )
-                try:
-                    if c.viewer:
-                        rows = []
-                        cursors = set()
-                        cursor = None
-                        while True:
-                            data = c.api(
-                                f"highlights/{uid}/highlights_tray/", max_id=cursor
-                            )
-                            rows.extend(sequence(data, "tray"))
-                            if not data.get("more_available"):
-                                break
-                            cursor = data.get("next_max_id")
-                            if not cursor or cursor in cursors:
-                                raise Error("Partial Instagram highlight list.")
-                            cursors.add(cursor)
-                    else:
-                        data = user.get("lox_highlights_connection") or {}
-                        rows = [e["node"] for e in sequence(data, "edges")]
-                        if (data.get("page_info") or {}).get("has_next_page"):
-                            tree["incomplete"] = True
-                            log(
-                                "Public highlight list truncated. Sign in for the full list."
-                            )
-                    for row in rows:
-                        key = highlight_id(row)
+
+                def add_highlight(row):
+                    if not isinstance(row, dict) or not isinstance(
+                        row.get("title") or "", str
+                    ):
+                        raise Error("Invalid highlight metadata.")
+                    key = highlight_id(row)
+                    if "ig:Highlights:" + key not in plan["albums"]:
                         add(
                             "Highlights",
                             key,
                             row.get("title") or "Highlight " + key,
                             group,
                         )
-                    if not rows:
+
+                try:
+                    if c.viewer:
+                        cursors = set()
+                        cursor = None
+                        while True:
+                            data = c.api(
+                                f"highlights/{uid}/highlights_tray/", max_id=cursor
+                            )
+                            for row in sequence(data, "tray"):
+                                add_highlight(row)
+                            if not data.get("more_available"):
+                                break
+                            cursor = data.get("next_max_id")
+                            if not cursor or str(cursor) in cursors:
+                                raise Error("Partial Instagram highlight list.")
+                            cursors.add(str(cursor))
+                    else:
+                        data = user.get("lox_highlights_connection") or {}
+                        for edge in sequence(data, "edges"):
+                            add_highlight(
+                                edge.get("node") if isinstance(edge, dict) else None
+                            )
+                        if (data.get("page_info") or {}).get("has_next_page"):
+                            raise Error(
+                                "Public highlight list truncated. Sign in for the full list."
+                            )
+                    if not group["albums"]:
                         log("No highlights listed.")
-                except Intervention:
-                    raise
-                except Error as e:
+                except Error as exc:
                     tree["incomplete"] = True
-                    log(f"Highlights unavailable. {e}")
+                    if isinstance(exc, Intervention):
+                        plan["blocked"] = str(exc)
+                        log(
+                            f"Instagram requests stopped. {exc} Resolve this and run Discover Galleries again."
+                        )
+                    else:
+                        log(
+                            f"Highlights incomplete. {exc} Run Discover Galleries to retry. Other albums remain available."
+                        )
                 if group["albums"]:
                     tree["children"].append(group)
                 if not c.viewer:
@@ -594,9 +612,19 @@ def download(
 ):
     if not plan or plan["root"] != digest(url):
         raise Error("Instagram URL changed. Discover again.")
+    if plan.get("blocked"):
+        raise Intervention(
+            plan["blocked"] + " Run Discover Galleries again before downloading."
+        )
     with job("" if plan["kind"] == "Direct" else source, log, stop, polite) as c:
         if c.scope != plan["scope"]:
             raise Error("Instagram account changed. Discover again.")
+        if "user" in plan:
+            current = c.profile(plan["user"]["username"])
+            if pk(current) != pk(plan["user"]):
+                raise Error("Instagram profile identity changed. Discover again.")
+            check_access(c, current)
+            plan = dict(plan, user=current)
         root = (Path(output) / "Instagram").resolve()
         with closing(database(root)) as db:
             archive = Archive(c, db, root, plan, minimum, sidecars, quick)

@@ -589,25 +589,32 @@ class Client:
         if not self.viewer:
             raise Error("Stories and highlights require sign-in.")
         data = self.api("feed/reels_media/", reel_ids=key)
-        reels = data.get("reels") or {}
-        reel = reels.get(key) or next(
-            (v for v in data.get("reels_media", []) if str(v.get("id")) == key), None
-        )
+        mapping = data.get("reels", {})
+        listing = data.get("reels_media", [])
         if (
-            not reel
-            and not story
-            and not key.startswith("highlight:")
-            and data.get("reels") == {}
-            and data.get("reels_media") == []
-            and data.get("status") == "ok"
-        ):
-            return []
-        if not reel:
-            raise Error(
-                "Story expired or unavailable."
-                if story
-                else "Story collection unavailable. Check access."
+            not isinstance(mapping, dict)
+            or not isinstance(listing, list)
+            or not any(field in data for field in ("reels", "reels_media"))
+            or any(not isinstance(value, dict) for value in mapping.values())
+            or any(
+                not isinstance(value, dict) or not value.get("id") for value in listing
             )
+        ):
+            raise Error("Malformed Instagram story response.")
+        if data.get("status", "ok") != "ok":
+            raise Error("Instagram story request failed.")
+        reel = mapping.get(key)
+        if reel is None:
+            reel = next((v for v in listing if str(v["id"]) == key), None)
+        if reel is None:
+            if not mapping and not listing and data.get("status") == "ok":
+                if story:
+                    raise Error("Story expired or unavailable.")
+                if not key.startswith("highlight:"):
+                    return []
+            raise Error("Story collection unavailable. Check access.")
+        if str(reel.get("id", key)) != key:
+            raise Error("Unexpected Instagram story collection.")
         items = sequence(reel, "items")
         if reel.get("more_available") or int(reel.get("media_count") or 0) > len(items):
             raise Error("Instagram returned a partial story collection.")

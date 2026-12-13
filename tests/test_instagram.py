@@ -177,7 +177,8 @@ class Transport(unittest.TestCase):
                         ("sessionid", "b"),
                         ("other", "c"),
                     ]
-                )
+                ),
+                encoding="utf-8",
             )
             client = api.Client(str(path), print, None)
             self.addCleanup(client.close)
@@ -190,7 +191,7 @@ class Transport(unittest.TestCase):
             client.api = Mock(return_value={"user": {"pk": 10}})
             with self.assertRaises(api.Intervention):
                 client.validate()
-            path.write_text("# Netscape HTTP Cookie File\n")
+            path.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
             with self.assertRaises(api.Intervention):
                 api.cookies(str(path))
 
@@ -238,6 +239,39 @@ class Transport(unittest.TestCase):
         self.assertEqual(self.c.stories("57"), [])
         with self.assertRaises(api.Error):
             self.c.stories("highlight:57")
+
+    def test_story_response_variants(self):
+        self.c.viewer = "9"
+        reel = dict(id="57", items=[photo(1)])
+        for data in (
+            dict(reels={}),
+            dict(reels_media=[]),
+            dict(reels={}, reels_media=[]),
+        ):
+            self.c.api = Mock(return_value=dict(data, status="ok"))
+            self.assertEqual(self.c.stories("57"), [])
+            with self.assertRaisesRegex(api.Error, "expired"):
+                self.c.stories("57", "1")
+            with self.assertRaises(api.Error):
+                self.c.stories("highlight:57")
+        for data in (
+            dict(reels={"57": reel}),
+            dict(reels_media=[reel]),
+            dict(reels={"57": reel}, reels_media=[reel]),
+        ):
+            self.c.api = Mock(return_value=data)
+            self.assertEqual(self.c.stories("57"), [photo(1)])
+        for data in (
+            {},
+            dict(reels=None),
+            dict(reels_media={}),
+            dict(reels_media=[None]),
+            dict(reels={"57": {}}),
+            dict(reels_media=[], status="fail"),
+        ):
+            self.c.api = Mock(return_value={"status": "ok", **data})
+            with self.assertRaises(api.Error):
+                self.c.stories("57")
 
     def test_private(self):
         with patch.object(
@@ -384,7 +418,7 @@ class Storage(unittest.TestCase):
         self.assertEqual(self.c.request.call_count, 1)
         self.assertEqual(self.c.stories.call_args_list[0].args[0], "57")
         self.assertEqual(len(list(self.root.rglob("*.jpg"))), 3)
-        tree["_instagram"]["user"] = dict(USER, username="new")
+        self.c.profile.return_value = dict(USER, username="new")
         archive.download(
             ROOT,
             selected,
@@ -395,7 +429,7 @@ class Storage(unittest.TestCase):
         )
         self.assertEqual(len(list(self.root.rglob("*.jpg"))), 3)
         for path in self.root.rglob("*.json"):
-            self.assertNotIn(CDN, path.read_text())
+            self.assertNotIn(CDN, path.read_text(encoding="utf-8"))
         self.assertNotIn(CDN.encode(), next(self.root.rglob("*.sqlite3")).read_bytes())
 
     def test_upgrade_explicit_hdr_and_windows_name(self):
@@ -467,6 +501,62 @@ class Storage(unittest.TestCase):
         next(self.root.rglob("*.jpg")).unlink()
         archive.download(ROOT, albums, self.root, self.log.append, tree["_instagram"])
         self.assertEqual(self.c.post.call_count, 2)
+
+    def test_public_plan_refresh(self):
+        self.c.viewer = ""
+
+        def profile(*numbers):
+            return dict(
+                USER,
+                polaris_ordered_timeline_connection=dict(
+                    edges=[dict(node=dict(photo(i), code=str(i))) for i in numbers],
+                    page_info=dict(has_next_page=False),
+                ),
+            )
+
+        self.c.profile.side_effect = [
+            profile(1),
+            profile(2, 1),
+            profile(3, 2, 1),
+            dict(USER, pk="99"),
+        ]
+        self.c.post = Mock(side_effect=lambda code: photo(int(code)))
+        tree = archive.discover(ROOT, self.log.append)
+        plan = tree["_instagram"]
+        self.assertNotIn(api.TIMELINE, plan["user"])
+        albums = [a for a in select(tree) if a[0] == "Posts"]
+        for quick, count in [(True, 2), (False, 3)]:
+            archive.download(
+                ROOT, albums, self.root, self.log.append, plan, quick=quick
+            )
+            self.assertEqual(len(list(self.root.rglob("*.jpg"))), count)
+        with self.assertRaisesRegex(api.Error, "identity changed"):
+            archive.download(ROOT, albums, self.root, self.log.append, plan)
+
+    def test_partial_highlight_isolation(self):
+        for exc in (api.Error("Access denied"), api.Intervention("Rate limit")):
+            self.c.api.side_effect = [
+                dict(
+                    tray=[dict(id="highlight:11")], more_available=True, next_max_id="x"
+                ),
+                exc,
+            ]
+            tree = archive.discover(ROOT, self.log.append)
+            self.assertTrue(tree["incomplete"])
+            self.assertEqual(len(tree["children"][0]["albums"]), 1)
+            albums = [a for a in select(tree) if a[0] == "Stories"]
+            self.c.stories = Mock(return_value=[])
+            if isinstance(exc, api.Intervention):
+                with self.assertRaises(api.Intervention):
+                    archive.download(
+                        ROOT, albums, self.root, self.log.append, tree["_instagram"]
+                    )
+                self.c.stories.assert_not_called()
+            else:
+                archive.download(
+                    ROOT, albums, self.root, self.log.append, tree["_instagram"]
+                )
+                self.c.stories.assert_called_once()
 
     def test_highlight_pages(self):
         self.c.api.side_effect = [
