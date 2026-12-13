@@ -158,6 +158,32 @@ downloaded files are never removed or replaced.
 Pixel dimensions do not measure sharpness, compression artifacts, lighting or
 aesthetic quality. A separate manual review is still needed for curated datasets.
 
+### Instagram browser capture
+
+Use **Browser capture** when Instagram's metadata APIs are unavailable. This
+mode archives media metadata delivered to your signed-in Chrome tab during
+ordinary browsing. It does not send Instagram metadata requests or replay
+browser requests. The existing media-quality, HDR, validation and archive
+index code processes the captured representations.
+
+1. Reload the unpacked Copperminer extension in `chrome://extensions` after
+   updating. Open the exact profile, post, story or highlight in regular Chrome.
+2. Select **Browser capture**, start discovery, open the extension, select the
+   target tab and enter the connection code.
+3. Click **Start capture** in the extension. Chrome displays a debugging
+   notice. Reload the target and browse the media normally (scroll its posts
+   or Reels, or view the requested story/highlight).
+4. Click **Finish capture**. Select the captured albums and start download.
+
+Capture is limited to the selected tab and target. The extension inspects
+first-party metadata responses locally and exports only matching media
+representations, never request headers, cookies, or raw response bodies.
+Capture stops on account or target changes, and detaches when finished or
+cancelled. Do not open Chrome DevTools for the selected tab while capture is
+active. Captured albums are partial snapshots, not proof of complete profile
+history. Expired URLs require a new capture. The existing Chrome API mode
+remains available for compatible endpoints.
+
 ### Request pacing
 
 **Coppermine safety defaults:** Coppermine galleries always enforce a shared

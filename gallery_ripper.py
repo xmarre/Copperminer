@@ -4644,7 +4644,7 @@ class GalleryRipperApp(tb.Window):
         self.ig_sidecars = tk.BooleanVar(value=False)
         ttk.Label(ig, text="Instagram session").pack(side="left")
         mode = ttk.Combobox(ig, textvariable=self.ig_mode, width=23, state="readonly",
-                            values=("Public", "Existing Chrome session", "Browser login", "Firefox", "Chrome", "Edge", "Cookie file"))
+                            values=("Public", "Browser capture", "Existing Chrome session", "Browser login", "Firefox", "Chrome", "Edge", "Cookie file"))
         mode.pack(side="left", padx=5)
 
         def choose_cookies():
@@ -5584,17 +5584,19 @@ class GalleryRipperApp(tb.Window):
         folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "browser_extension")
         self.clipboard_clear()
         self.clipboard_append(folder)
-        self.ig_mode.set("Existing Chrome session")
+        self.ig_mode.set("Browser capture")
         messagebox.showinfo(
-            "Existing Chrome session",
+            "Browser capture",
             "In your regular Chrome profile:\n"
             "1. Open chrome://extensions and enable Developer mode.\n"
             "2. Choose Load unpacked and select the browser_extension folder.\n"
             "The folder path has been copied to your clipboard:\n" + folder + "\n\n"
-            "3. Open an Instagram tab where you are already signed in.\n"
+            "3. Open the exact target in your signed-in Instagram tab.\n"
             "4. Start Discover Galleries, then click the Copperminer extension.\n"
-            "5. Select the Instagram tab and paste the connection code from the log.\n\n"
-            "Keep both browser tabs open. No new Instagram or Chrome sign-in is required."
+            "5. Select the Instagram tab and paste the connection code from the log.\n"
+            "6. Click Start capture, reload the target and browse its media normally.\n"
+            "7. Click Finish capture in the extension. Select the captured albums to download.\n\n"
+            "Keep both tabs open. Chrome displays a debugging notice during capture."
         )
 
     def instagram_source(self, url):

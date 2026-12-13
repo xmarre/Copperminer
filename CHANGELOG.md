@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Add explicit Browser capture mode for metadata delivered during normal authorized Instagram browsing. Archive matching captured media through the existing quality-selection and validation pipeline without replaying metadata requests.
+- Mark captured albums as partial snapshots; stop on target or account changes and require a new capture for expired media.
+
 ## 0.4.14 — 2026-12-13
 
 ### Fixed
