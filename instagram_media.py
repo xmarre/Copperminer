@@ -380,6 +380,56 @@ def inspect_file(path, video, has_audio, minimum):
     return ext if w >= minimum[0] and h >= minimum[1] else None
 
 
+def video_measurements(path):
+    """Use ffprobe when available, otherwise inspect the local MOV with PyAV."""
+    binary = shutil.which("ffprobe")
+    if binary:
+        args = [
+            binary, "-v", "error", "-protocol_whitelist", "file",
+            "-f", "mov", "-select_streams", "v:0", "-show_entries",
+            "stream=codec_name,width,height,avg_frame_rate,color_transfer,bit_rate",
+            "-of", "json", str(path),
+        ]
+        try:
+            result = subprocess.run(
+                args, timeout=10, check=True, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            stream = json.loads(result.stdout)["streams"][0]
+            transfer = stream.get("color_transfer")
+            return dict(
+                width=stream["width"], height=stream["height"],
+                codec=stream["codec_name"],
+                fps=fps(dict(fps=stream.get("avg_frame_rate"))) or None,
+                hdr=None if transfer in (None, "unknown", "unspecified")
+                else transfer in ("smpte2084", "arib-std-b67"),
+                bitrate=bitrate(stream | {"bitrate": stream.get("bit_rate")}) or None,
+            )
+        except (OSError, ValueError, subprocess.SubprocessError, KeyError, IndexError):
+            pass
+    try:
+        import av
+    except ImportError:
+        return {}
+    try:
+        with path.open("rb") as source, av.open(
+            source, format="mov", options={"protocol_whitelist": "file"}
+        ) as container:
+            stream = container.streams.video[0]
+            context = stream.codec_context
+            transfer = int(context.color_trc)
+            return dict(
+                width=context.width or None, height=context.height or None,
+                codec=context.name,
+                fps=fps(dict(fps=stream.average_rate)) or None,
+                hdr=None if transfer in (0, 2) else transfer in (16, 18),
+                bitrate=context.bit_rate or None,
+            )
+    except (av.error.FFmpegError, OSError, ValueError, TypeError, AttributeError, IndexError):
+        return {}
+
+
 def characteristics(path):
     """Read the actual file. Never fill missing measurements from the API."""
     if path.suffix != ".mp4":
@@ -407,53 +457,95 @@ def characteristics(path):
             return info
     kinds = tracks(path)
     info = dict(video=b"vide" in kinds, audio=b"soun" in kinds)
-    binary = shutil.which("ffprobe")
-    if binary:
-        args = [
-            binary,
-            "-v",
-            "error",
-            "-protocol_whitelist",
-            "file",
-            "-f",
-            "mov",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=codec_name,width,height,avg_frame_rate,color_transfer,bit_rate",
-            "-of",
-            "json",
-            str(path),
-        ]
-        try:
-            result = subprocess.run(
-                args,
-                timeout=10,
-                check=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            stream = json.loads(result.stdout)["streams"][0]
-            info.update(
-                width=stream["width"],
-                height=stream["height"],
-                codec=stream["codec_name"],
-                fps=fps(dict(fps=stream.get("avg_frame_rate"))),
-                hdr=stream.get("color_transfer") in ("smpte2084", "arib-std-b67"),
-                bitrate=int(stream.get("bit_rate") or 0),
-            )
-        except (OSError, ValueError, subprocess.SubprocessError, KeyError, IndexError):
-            pass
+    info.update(video_measurements(path))
     return info
 
 
 def measured_rank(info):
     return (
         bool(info.get("hdr")),
-        info.get("width", 0) * info.get("height", 0),
+        (info.get("width") or 0) * (info.get("height") or 0),
         fps(info),
     )
+
+
+def compare_quality(candidate, previous):
+    """Return -1/0/1 for comparable measurements, None for unknown quality.
+
+    HDR, pixel count and frame rate follow the candidate ranking. Bitrate is
+    comparable only within one codec family and is a tie-breaker, not a
+    cross-codec quality metric. Missing values cannot authorize replacement.
+    """
+    if bool(candidate.get("video")) != bool(previous.get("video")):
+        return None
+
+    def pixels(info):
+        w, h = info.get("width"), info.get("height")
+        return w * h if w and h else None
+
+    fields = ["hdr", "pixels"]
+    if candidate.get("video"):
+        fields.append("fps")
+    for field in fields:
+        a = pixels(candidate) if field == "pixels" else candidate.get(field)
+        b = pixels(previous) if field == "pixels" else previous.get(field)
+        if a is None or b is None:
+            return None
+        if a != b:
+            return 1 if a > b else -1
+    if candidate.get("video"):
+        if not codec(candidate) or codec(candidate) != codec(previous):
+            return None
+        a, b = bitrate(candidate), bitrate(previous)
+        if not a or not b:
+            return None
+        return (a > b) - (a < b)
+    return 0
+
+
+def incomplete_video(info):
+    return info.get("video") and any(
+        info.get(key) is None for key in ("width", "height", "fps", "hdr", "codec", "bitrate")
+    )
+
+
+def file_digest(path):
+    with path.open("rb") as source:
+        digest = sha256()
+        while block := source.read(1024 * 1024):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def belongs(path, base):
+    return path.parent == base.parent and (
+        path.stem == base.name or path.stem.startswith(base.name + "_variant_")
+    )
+
+
+def destination(base, ext, source, info):
+    """Keep incomparable representations and audio recovery beside the original."""
+    dest = base.with_suffix(ext)
+    if not dest.exists() or dest.samefile(source):
+        return dest
+    # Compare against the actual destination, not a potentially different
+    # representation chosen from another collection.
+    try:
+        previous = characteristics(dest)
+    except (Error, OSError, ValueError, SyntaxError):
+        previous = {}
+    comparison = compare_quality(info, previous) if previous else None
+    if comparison == 1 and not (previous.get("audio") and not info.get("audio")):
+        return dest
+    if comparison == 0 and info.get("audio") and not previous.get("audio"):
+        return dest
+    digest = file_digest(source)
+    if file_digest(dest) == digest:
+        return dest
+    variant = base.with_name(base.name + "_variant_" + digest[:16]).with_suffix(ext)
+    if variant.exists() and file_digest(variant) != digest:
+        raise Error("Instagram variant filename collision. Existing file retained.")
+    return variant
 
 
 def signature(row):
@@ -540,13 +632,18 @@ def transfer(client, item, base, minimum, *, verified=None, previous=None):
             path = candidate
             info = characteristics(path)
             info["source"] = signature(row)
-            if previous and (
-                measured_rank(info) < measured_rank(previous)
-                or (previous.get("audio") and not info.get("audio"))
-            ):
-                raise Error(
-                    "Replacement would lose verified quality or audio. Existing file retained."
-                )
+            if previous:
+                comparison = compare_quality(info, previous)
+                audio_gain = info.get("audio") and not previous.get("audio")
+                if comparison == -1 and not audio_gain:
+                    raise Error(
+                        "Replacement would lose verified quality. Existing file retained."
+                    )
+                if previous.get("audio") and not info.get("audio"):
+                    raise Error("Replacement would lose audio. Existing file retained.")
+            dest = destination(base, ext, path, info)
+            if dest != base.with_suffix(ext):
+                client.log("Keeping an additional Instagram representation.")
             verified.update(info)
         check(client.stop)
         os.replace(path, dest)
