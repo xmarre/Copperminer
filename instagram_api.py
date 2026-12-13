@@ -1,0 +1,505 @@
+"""Instagram web transport. Only the fixed web origin receives imported cookies."""
+
+import hashlib
+import http.cookiejar
+import json
+import re
+from contextlib import contextmanager
+from urllib.parse import urljoin, urlsplit
+
+import requests
+from bs4 import BeautifulSoup
+from request_pacing import (
+    HostRequestPacer,
+    PacedSession,
+    PacingCancelled,
+    retry_after_seconds,
+)
+
+WEB = "https://www.instagram.com/"
+PACER = HostRequestPacer()
+PACER.set_host_min_interval(WEB, 3)
+NAV = {
+    "Accept": "text/html",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
+}
+APP = {
+    "X-IG-App-ID": "936619743392459",
+    "X-Requested-With": "XMLHttpRequest",
+    "Referer": WEB,
+}
+TIMELINE = "polaris_ordered_timeline_connection"
+
+
+class Error(RuntimeError):
+    """Only fixed, non-sensitive messages may cross the worker boundary."""
+
+
+class Intervention(Error):
+    pass
+
+
+class Expired(Error):
+    pass
+
+
+def check(stop):
+    if stop and stop.is_set():
+        raise PacingCancelled("Instagram stopped.")
+
+
+def cdn(url):
+    p = urlsplit(url)
+    return (
+        p.scheme == "https"
+        and not p.username
+        and not p.password
+        and p.port in (None, 443)
+        and (p.hostname or "").endswith((".cdninstagram.com", ".fbcdn.net"))
+    )
+
+
+def normalize(url):
+    url = url.strip()
+    return url if "://" in url else "https://" + url
+
+
+def matches(url):
+    try:
+        p = urlsplit(normalize(url))
+        return p.hostname in {
+            "instagram.com",
+            "www.instagram.com",
+            "m.instagram.com",
+            "instagr.am",
+            "www.instagr.am",
+        } or cdn(normalize(url))
+    except ValueError:
+        return False
+
+
+def parse(url):
+    url = normalize(url)
+    p = urlsplit(url)
+    if (
+        not matches(url)
+        or p.scheme not in ("https", "http")
+        or p.username
+        or p.port not in (None, 443)
+    ):
+        raise Error("Invalid Instagram origin.")
+    if cdn(url):
+        return "Direct", url, ""
+    path = p.path.strip("/")
+    for pattern, kind in [
+        (r"share/(?:p/|reel/|stories/)?([\w-]+)", "Share"),
+        (r"stories/highlights/(\d+)", "Highlights"),
+        (r"stories/([\w.]+)(?:/(\d+))?", "Stories"),
+        (r"(?:[\w.]+/)?(?:p|reels?|tv)/([\w-]+)(?:/embed)?", "Post"),
+        (r"(?:_u/)?([\w.]{1,30})(?:/(reels|tagged|posts))?", "Profile"),
+    ]:
+        match = re.fullmatch(pattern, path, re.ASCII)
+        if match:
+            name, detail = (match.groups() + ("",))[:2]
+            if name in (".", "..") or (
+                kind == "Profile"
+                and name.lower()
+                in {
+                    "explore",
+                    "accounts",
+                    "direct",
+                    "reels",
+                    "stories",
+                    "p",
+                    "share",
+                    "reel",
+                    "tv",
+                }
+            ):
+                break
+            return kind, name, detail or ""
+    raise Error(
+        "Unsupported Instagram link. Paste a profile, post, reel, story or highlight."
+    )
+
+
+def pk(item):
+    value = str(item.get("pk") or item.get("id") or "").split("_")[0]
+    if not re.fullmatch("[0-9]{1,30}", value):
+        raise Error("Missing Instagram numeric identifier.")
+    return value
+
+
+def sequence(obj, key):
+    if not isinstance(obj, dict) or not isinstance(obj.get(key), list):
+        raise Error("Incomplete Instagram collection response.")
+    return obj[key]
+
+
+def cookies(source):
+    if not source:
+        return {}
+    try:
+        if source in ("chrome", "firefox", "edge"):
+            import browser_cookie3
+
+            jar = getattr(browser_cookie3, source)(domain_name="instagram.com")
+        else:
+            jar = http.cookiejar.MozillaCookieJar(source)
+            jar.load(ignore_discard=True)
+        values = {}
+        for c in jar:
+            if (
+                c.domain.lstrip(".") in ("instagram.com", "www.instagram.com")
+                and not c.is_expired()
+                and c.name
+                in {
+                    "sessionid",
+                    "ds_user_id",
+                    "csrftoken",
+                    "mid",
+                    "ig_did",
+                    "rur",
+                    "datr",
+                }
+            ):
+                if c.name in values and values[c.name] != c.value:
+                    raise ValueError
+                values[c.name] = c.value
+    except Exception:
+        raise Intervention(
+            "Cannot import one Instagram account. Try a Netscape cookie file."
+        ) from None
+    if (
+        not all(values.get(k) for k in ("sessionid", "csrftoken", "ds_user_id"))
+        or not values["ds_user_id"].isdigit()
+    ):
+        raise Intervention(
+            "Instagram cookies missing or expired. Sign in again and reimport."
+        )
+    return values
+
+
+def embedded(obj):
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if key in ("xig_user_by_username", "xig_polaris_media") and isinstance(
+                value, dict
+            ):
+                yield key, value
+            elif isinstance(value, (list, dict)):
+                yield from embedded(value)
+    elif isinstance(obj, list):
+        for value in obj:
+            yield from embedded(value)
+
+
+def classify(response, data=None, media=False):
+    status = response.status_code
+    location = response.headers.get("Location", "").lower()
+    data = data or {}
+    message = (
+        str(data.get("message", "")).lower()
+        + " "
+        + location
+        + " "
+        + str(data.get("error_type", ""))
+    )
+    if status == 429 or any(
+        s in message
+        for s in ("please wait", "rate_limit", "feedback_required", "try again later")
+    ):
+        delay = retry_after_seconds(response.headers.get("Retry-After"))
+        hint = f" Retry after {delay:g} seconds." if delay is not None else ""
+        raise Intervention(("CDN" if media else "Instagram") + " rate limit." + hint)
+    if media and status in (401, 403, 404, 410):
+        raise Expired("Media URL expired or access denied.")
+    if (
+        any(s in message for s in ("challenge", "checkpoint", "two_factor", "consent"))
+        or data.get("two_factor_required")
+        or data.get("challenge")
+    ):
+        raise Intervention(
+            "Complete Instagram verification in your browser and reimport cookies."
+        )
+    if status == 401 or "login" in message or location == WEB:
+        raise Intervention("Instagram sign-in required or session expired.")
+    if status == 403 or "not authorized" in message or "private" in message:
+        raise Error("Instagram access denied. Check account permissions.")
+    if status in (404, 410):
+        raise Error("Instagram content unavailable or removed.")
+    if status != 200 or data.get("status") == "fail" or data.get("errors"):
+        raise Error(f"Instagram request failed (HTTP {status}).")
+
+
+class Client:
+    def __init__(self, source, log, stop, polite=False):
+        self.log, self.stop, self.polite = log, stop, polite
+        self.web, self.files = PacedSession(), PacedSession()
+        for session in (self.web, self.files):
+            session.pacer = PACER
+            session.headers["User-Agent"] = (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
+            )
+        values = cookies(source)
+        self.viewer = values.get("ds_user_id", "")
+        self.scope = hashlib.sha256(self.viewer.encode()).hexdigest()[:20]
+        for k, v in values.items():
+            self.web.cookies.set(k, v, domain=".instagram.com", secure=True)
+        self.tokens = None
+
+    def close(self):
+        for session in (self.web, self.files):
+            session.cookies.clear()
+            session.close()
+
+    def validate(self):
+        if self.viewer:
+            data = self.api("accounts/current_user/", edit="true")
+            if not data.get("user") or pk(data["user"]) != self.viewer:
+                raise Intervention(
+                    "Cannot validate Instagram session. Reimport cookies."
+                )
+            self.log("Instagram session verified.")
+
+    @contextmanager
+    def request(
+        self, url, *, media=False, form=None, headers=None, redirect=False, params=None
+    ):
+        if not (cdn(url) if media else url.startswith(WEB)):
+            raise Error("Untrusted Instagram destination.")
+        session = self.files if media else self.web
+        for attempt in range(3):
+            check(self.stop)
+            try:
+                with session.polite_mode(self.polite):
+                    r = session.request(
+                        "POST" if form else "GET",
+                        url,
+                        data=form,
+                        headers=headers,
+                        params=params,
+                        timeout=(10, 30),
+                        stream=media,
+                        allow_redirects=False,
+                        _pacing_stop_event=self.stop,
+                    )
+            except PacingCancelled:
+                raise
+            except requests.RequestException:
+                if attempt == 2:
+                    raise Error("Instagram connection failed.") from None
+            else:
+                if r.status_code not in (500, 502, 503, 504) or attempt == 2:
+                    with r:
+                        if not (redirect and r.is_redirect) and (
+                            media or not headers or headers == NAV or r.is_redirect
+                        ):
+                            classify(r, media=media)
+                        yield r
+                    return
+                r.close()
+            self.log(f"Transient Instagram connection error. Retry {attempt + 1}/2.")
+
+    def api(self, path, post=False, **params):
+        headers = dict(APP)
+        csrf = self.web.cookies.get_dict().get("csrftoken")
+        if csrf:
+            headers["X-CSRFToken"] = csrf
+        if path == "graphql":
+            url = WEB + "api/graphql"
+            headers["X-FB-LSD"] = params["lsd"]
+        else:
+            url = WEB + "api/v1/" + path
+        with self.request(
+            url, headers=headers, **({"form": params} if post else {"params": params})
+        ) as r:
+            try:
+                data = r.json()
+            except ValueError:
+                classify(r)
+                raise Intervention(
+                    "Instagram returned a web page. Check sign-in and verification."
+                ) from None
+            if not isinstance(data, dict):
+                raise Error("Invalid Instagram response.")
+            classify(r, data)
+            return data
+
+    def share(self, url):
+        url = WEB + urlsplit(normalize(url)).path.lstrip("/")
+        for _ in range(4):
+            with self.request(url, headers=NAV, redirect=True) as r:
+                if not r.is_redirect:
+                    break
+                dest = urljoin(url, r.headers["Location"])
+                if not matches(dest) or cdn(dest):
+                    break
+                if "/accounts/" in dest or "/challenge/" in dest:
+                    classify(r)
+                if parse(dest)[0] != "Share":
+                    return dest
+                url = WEB + urlsplit(dest).path.lstrip("/")
+        raise Error("Share link unresolved. Paste the destination URL.")
+
+    def page(self, path, key):
+        with self.request(WEB + path, headers=NAV) as r:
+            html = r.text
+        result = {}
+        for script in BeautifulSoup(html, "html.parser").select(
+            'script[type="application/json"]'
+        ):
+            check(self.stop)
+            try:
+                content = json.loads(script.string or "")
+            except ValueError:
+                continue
+            for name, obj in embedded(content):
+                if name == key:
+                    result.update(obj)
+        if not result:
+            raise Intervention(
+                "No embedded Instagram data. Check sign-in, availability and access."
+            )
+        return result
+
+    def profile(self, name):
+        if self.viewer:
+            user = (
+                self.api("users/web_profile_info/", username=name)
+                .get("data", {})
+                .get("user")
+            )
+        else:
+            user = self.page(name.lower() + "/", "xig_user_by_username")
+        if not user or str(user.get("username", "")).lower() != name.lower():
+            raise Error("Instagram profile unavailable or changed.")
+        pk(user)
+        return user
+
+    def post(self, code):
+        if not re.fullmatch("[A-Za-z0-9_-]+", code):
+            raise Error("Invalid post code.")
+        if self.viewer:
+            number = 0
+            for c in code[: len(code) - 28 if len(code) > 28 else len(code)]:
+                number = (
+                    64 * number
+                    + "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".index(
+                        c
+                    )
+                )
+            items = sequence(self.api(f"media/{number}/info/"), "items")
+            if not items or pk(items[0]) != str(number):
+                raise Error("Post unavailable.")
+            return items[0]
+        obj = self.page(f"p/{code}/", "xig_polaris_media")
+        item = obj.get("if_not_gated_logged_out")
+        if not item:
+            raise Intervention("Sign in to access this Instagram post.")
+        if item.get("code") != code:
+            raise Error("Unexpected Instagram post.")
+        return item
+
+    def connection(self, user, cursor):
+        if not cursor:
+            return user.get(TIMELINE)
+        if not self.tokens:
+            with self.request(WEB, headers=NAV) as r:
+                html = r.text
+            lsd = re.search(r'"LSD",\[\],\{[^{}]*"token":"([^"]+)"', html)
+            av = re.search(r'"IG_USER_EIMU":"?(\d+)', html)
+            if not (lsd and av):
+                raise Intervention(
+                    "Public pagination unavailable. Sign in to continue."
+                )
+            self.tokens = dict(lsd=lsd[1], av=av[1])
+        variables = {
+            "id": user["id"],
+            "after": cursor,
+            "first": 12,
+            "before": None,
+            "last": None,
+            "__relay_internal__pv__PolarisSEOIsCrawlerrelayprovider": False,
+        }
+        result = self.api(
+            "graphql",
+            True,
+            doc_id="28904005159232689",
+            server_timestamps="true",
+            variables=json.dumps(variables),
+            **self.tokens,
+        )
+        return result["data"]["node"][TIMELINE]
+
+    def pages(self, user, category):
+        uid = pk(user)
+        cursor = None
+        seen = set()
+        while True:
+            check(self.stop)
+            self.log(f"{category} · page {len(seen) + 1}")
+            if not self.viewer:
+                if category != "Posts":
+                    raise Error(f"Sign in to retrieve {category}.")
+                data = self.connection(user, cursor)
+                items = [e["node"] for e in sequence(data, "edges")]
+                page = data["page_info"]
+                more, nxt = page.get("has_next_page"), page.get("end_cursor")
+            elif category == "Reels":
+                data = self.api(
+                    "clips/user/",
+                    True,
+                    target_user_id=uid,
+                    page_size=30,
+                    include_feed_video="true",
+                    max_id=cursor,
+                )
+                items = [i["media"] for i in sequence(data, "items")]
+                page = data["paging_info"]
+                more, nxt = page.get("more_available"), page.get("max_id")
+            else:
+                path = (
+                    f"feed/user/{uid}/"
+                    if category == "Posts"
+                    else f"usertags/{uid}/feed/"
+                )
+                data = self.api(path, count=30, max_id=cursor)
+                items = sequence(data, "items")
+                more, nxt = data.get("more_available"), data.get("next_max_id")
+            if not isinstance(more, bool) or (
+                more and (not items or not nxt or str(nxt) in seen)
+            ):
+                raise Error(
+                    "Incomplete or cyclic Instagram pagination. Restart discovery."
+                )
+            yield items
+            if not more:
+                return
+            cursor = str(nxt)
+            seen.add(cursor)
+
+    def stories(self, key, story=""):
+        if not self.viewer:
+            raise Error("Stories and highlights require sign-in.")
+        data = self.api("feed/reels_media/", reel_ids=key)
+        reels = data.get("reels") or {}
+        reel = reels.get(key) or next(
+            (v for v in data.get("reels_media", []) if str(v.get("id")) == key), None
+        )
+        if not reel:
+            raise Error(
+                "Story expired or unavailable."
+                if story
+                else "Story collection unavailable. Check access."
+            )
+        items = sequence(reel, "items")
+        if reel.get("more_available") or int(reel.get("media_count") or 0) > len(items):
+            raise Error("Instagram returned a partial story collection.")
+        if story:
+            items = [m for m in items if pk(m) == story]
+            if not items:
+                raise Error("Story expired or unavailable.")
+        return items
