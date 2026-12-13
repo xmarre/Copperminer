@@ -221,7 +221,34 @@ recover an expired signature or identify a higher-quality alternative.
    has not been traversed. Use **Stop** to cancel. A request already in flight
    may take until its timeout to return.
 
-**Sessions.** Browser login opens an installed Chrome or Edge with a separate
+**Existing Chrome session (recommended when Chrome cookie import or Browser login fails).**
+Use the regular Chrome profile where Instagram is already signed in. Install the
+included local extension once:
+
+1. In Copperminer, select **Existing Chrome session** and click **Browser setup**.
+2. Open `chrome://extensions` in regular Chrome, enable Developer mode, click
+   **Load unpacked**, and select the `browser_extension` folder in the Copperminer
+   installation (the setup dialog copies its path).
+3. Open an Instagram tab in that Chrome profile. Click **Discover Galleries** in
+   Copperminer, then open the Copperminer extension from Chrome's Extensions
+   menu. Select the Instagram tab, paste the connection code from the app log,
+   and click **Connect**.
+4. Keep both tabs open for discovery and download. The connection is reused
+   while Copperminer is running. Disconnect before switching accounts, and
+   rediscover after reconnecting. If using a share link, open it in Instagram
+   first and paste the destination URL.
+
+The extension runs only the supported read-only metadata requests in the selected
+Instagram document. Session cookies stay inside Chrome; the app receives metadata
+over an authenticated, loopback-only connection. No account password, cookie
+export, automated browser launch or additional login is required. CDN media
+transfers continue through Copperminer. Instagram can still reject or rate-limit
+requests; the job stops on sign-in or verification errors. If the tab is reloaded
+or closed, reconnect. Use the extension only from the Copperminer distribution;
+do not share the temporary connection code. The extension is not published in
+the Chrome Web Store.
+
+**Other sessions.** Browser login opens an installed Chrome or Edge with a separate
 profile under the current user's local application data folder
 (`Copperminer/instagram-browser`). Complete sign-in, two-factor authentication
 and verification in the browser. The browser manages its session on disk.

@@ -4643,8 +4643,8 @@ class GalleryRipperApp(tb.Window):
         self.ig_file = ""
         self.ig_sidecars = tk.BooleanVar(value=False)
         ttk.Label(ig, text="Instagram session").pack(side="left")
-        mode = ttk.Combobox(ig, textvariable=self.ig_mode, width=14, state="readonly",
-                            values=("Public", "Browser login", "Firefox", "Chrome", "Edge", "Cookie file"))
+        mode = ttk.Combobox(ig, textvariable=self.ig_mode, width=23, state="readonly",
+                            values=("Public", "Existing Chrome session", "Browser login", "Firefox", "Chrome", "Edge", "Cookie file"))
         mode.pack(side="left", padx=5)
 
         def choose_cookies():
@@ -4655,6 +4655,7 @@ class GalleryRipperApp(tb.Window):
                 self.log("Cookie file selected. Discover to validate the Instagram account.")
 
         ttk.Button(ig, text="Choose cookie file", command=choose_cookies).pack(side="left")
+        ttk.Button(ig, text="Browser setup", command=self.instagram_browser_setup).pack(side="left", padx=5)
         ttk.Checkbutton(ig, text="JSON sidecars", variable=self.ig_sidecars).pack(side="left", padx=8)
 
         avpf = ttk.Frame(control_frame)
@@ -5578,6 +5579,23 @@ class GalleryRipperApp(tb.Window):
             raise RuntimeError(f"Browser support installation failed: {exc}") from exc
         importlib.invalidate_caches()
         self.thread_safe_log("Browser support installed.")
+
+    def instagram_browser_setup(self):
+        folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "browser_extension")
+        self.clipboard_clear()
+        self.clipboard_append(folder)
+        self.ig_mode.set("Existing Chrome session")
+        messagebox.showinfo(
+            "Existing Chrome session",
+            "In your regular Chrome profile:\n"
+            "1. Open chrome://extensions and enable Developer mode.\n"
+            "2. Choose Load unpacked and select the browser_extension folder.\n"
+            "The folder path has been copied to your clipboard:\n" + folder + "\n\n"
+            "3. Open an Instagram tab where you are already signed in.\n"
+            "4. Start Discover Galleries, then click the Copperminer extension.\n"
+            "5. Select the Instagram tab and paste the connection code from the log.\n\n"
+            "Keep both browser tabs open. No new Instagram or Chrome sign-in is required."
+        )
 
     def instagram_source(self, url):
         if not instagram_api.matches(url) or self.ig_mode.get() == "Public":
