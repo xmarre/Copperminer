@@ -65,6 +65,16 @@ class Protocol(unittest.TestCase):
             self.assertEqual(result.result(timeout=3), (429, "45", [], True))
             self.assertEqual(self.send("/result", body).status_code, 409)
 
+    def test_opaque_redirect_preserves_unknown_status(self):
+        self.pair()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(self.b.request, "accounts/current_user/", False, {}, None)
+            cmd = self.send("/poll").json()["request"]
+            self.assertEqual(self.send("/result", {
+                "id": cmd["id"], "status": 0, "redirect": True, "json": False
+            }).status_code, 200)
+            self.assertEqual(result.result(timeout=3), (0, "", None, False))
+
     def test_cancel_retires_connection(self):
         self.pair()
         stop = threading.Event()
@@ -133,13 +143,29 @@ class Client(unittest.TestCase):
     def test_rate_limit_and_non_json(self):
         for response, expected in [
             ((429, "45", [], True), "rate limit"),
-            ((200, "", None, False), "web page"),
+            ((200, "", None, False), "non-JSON"),
             ((401, "", {}, True), "sign-in"),
         ]:
             self.transport.request.return_value = response
             with self.assertRaisesRegex(api.Intervention, expected):
                 self.c.api("feed/reels_media/", reel_ids="57")
         self.pacer.record_response.assert_called()
+
+    def test_diagnostics_distinguish_redirect_and_http_401(self):
+        self.transport.request.return_value = (0, "", None, False)
+        with self.assertRaisesRegex(api.Intervention, r"accounts/current_user/.*redirect.*status.*hidden") as exc:
+            self.c.validate()
+        self.assertNotIn("401", str(exc.exception))
+        self.pacer.record_response.assert_not_called()
+        self.transport.request.return_value = (401, "", {"message": "login_required"}, True)
+        with self.assertRaisesRegex(api.Intervention, r"accounts/current_user/.*HTTP 401, JSON.*sign-in requirement"):
+            self.c.validate()
+        self.assertEqual(self.c.viewer, "")
+        self.transport.request.return_value = (403, "", {"message": "private"}, True)
+        with self.assertRaisesRegex(api.Error, r"feed/user/<id>/.*HTTP 403") as exc:
+            self.c.api("feed/user/123456/", max_id="secret-cursor")
+        self.assertNotIn("123456", str(exc.exception))
+        self.assertNotIn("secret-cursor", str(exc.exception))
 
 
 @unittest.skipUnless(os.environ.get("COPPERMINER_TEST_BROWSER") == "1",
@@ -158,6 +184,7 @@ class BrowserIntegration(unittest.TestCase):
         self.assertNotIn("externally_connectable", manifest)
         logs = []
         calls = []
+        redirect_validation = False
         with tempfile.TemporaryDirectory() as profile, sync_playwright() as pw:
             context = pw.chromium.launch_persistent_context(
                 profile, channel="chromium", headless=True,
@@ -174,6 +201,9 @@ class BrowserIntegration(unittest.TestCase):
                         return
                     calls.append((path, r.request.method, r.request.all_headers()))
                     if path == "/api/v1/accounts/current_user/":
+                        if redirect_validation:
+                            r.fulfill(status=302, headers={"Location": api.WEB + "accounts/login/"})
+                            return
                         data = {"user": {"pk": "9"}}
                     elif path == "/api/v1/users/web_profile_info/":
                         data = {"data": {"user": {"pk": "57", "username": "example"}}}
@@ -234,6 +264,15 @@ class BrowserIntegration(unittest.TestCase):
                         self.assertTrue(calls)
                         self.assertTrue(all("sessionid=synthetic-only" in h.get("cookie", "") for _, _, h in calls))
                         self.assertNotIn("synthetic-only", "\n".join(logs))
+                        redirect_validation = True
+                        future = pool.submit(stories)
+                        deadline = time.monotonic() + 15
+                        while not future.done() and time.monotonic() < deadline:
+                            helper.wait_for_timeout(50)
+                        with self.assertRaisesRegex(api.Intervention, "redirect.*status.*hidden") as exc:
+                            future.result(timeout=1)
+                        self.assertNotIn("401", str(exc.exception))
+                        self.assertNotIn("/accounts/login/", [p for p, _, _ in calls])
                         helper.locator("#disconnect").click()
                     finally:
                         stop.set()

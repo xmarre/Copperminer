@@ -150,8 +150,18 @@ class Bridge:
                     self.condition.wait(0.2)
                 result = self.result
                 if result.get("error"):
-                    raise BridgeError("Instagram tab unavailable or changed. Reconnect in the browser.")
+                    messages = {
+                        "tab": "Selected Instagram document unavailable or changed.",
+                        "account": "Selected Instagram account changed.",
+                        "fetch": "Browser could not complete the Instagram request.",
+                        "size": "Instagram response exceeds the browser transport limit.",
+                    }
+                    code = result["error"]
+                    message = messages.get(code) if isinstance(code, str) else None
+                    raise BridgeError((message or "Instagram browser request failed.") + " Reconnect in the browser.")
                 status = result.get("status")
+                if type(status) is int and status == 0 and result.get("redirect") is True:
+                    return 0, "", None, False
                 if type(status) is not int or not 100 <= status <= 599:
                     raise BridgeError("Invalid browser response.")
                 retry = result.get("retry_after")

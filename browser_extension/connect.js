@@ -37,7 +37,7 @@ async function metadata(command) {
   if (location.origin !== "https://www.instagram.com" ||
       /\/(?:accounts\/login|challenge|checkpoint|two_factor)(?:\/|$)/.test(location.pathname) ||
       !(command.post ? command.path === "clips/user/" : getPath.test(command.path))) {
-    return {error: true};
+    return {error: "tab"};
   }
   const cookie = name => {
     const prefix = name + "=";
@@ -45,7 +45,7 @@ async function metadata(command) {
     return value ? value.slice(prefix.length) : "";
   };
   const current = cookie("ds_user_id");
-  if (command.viewer && current && current !== command.viewer) return {error: true};
+  if (command.viewer && current && current !== command.viewer) return {error: "account"};
   const url = new URL(command.path === "web/search/topsearch/" ?
     "/" + command.path : "/api/v1/" + command.path, location.origin);
   const params = new URLSearchParams(command.params);
@@ -62,18 +62,20 @@ async function metadata(command) {
       signal: AbortSignal.timeout(30000),
     });
     if (response.type === "opaqueredirect") {
-      return {status: 401, json: false, data: null, retry_after: ""};
+      // Fetch deliberately hides the status and destination of an opaque
+      // redirect. Do not invent a 401 or follow it.
+      return {status: 0, redirect: true, json: false, data: null, retry_after: ""};
     }
     const retry_after = response.headers.get("Retry-After") || "";
     const text = await response.text();
-    if (text.length > 12 * 1024 * 1024) return {error: true};
+    if (text.length > 12 * 1024 * 1024) return {error: "size"};
     try {
       return {status: response.status, json: true, data: JSON.parse(text), retry_after};
     } catch {
       return {status: response.status, json: false, data: null, retry_after};
     }
   } catch {
-    return {error: true};
+    return {error: "fetch"};
   }
 }
 
@@ -82,12 +84,12 @@ async function execute(c, request) {
     const target = c.documentId ? {tabId: c.tab, documentIds: [c.documentId]} :
       {tabId: c.tab, frameIds: [0]};
     const results = await chrome.scripting.executeScript({target, func: metadata, args: [request]});
-    if (results.length !== 1 || !results[0].documentId) return {error: true};
-    if (c.documentId && c.documentId !== results[0].documentId) return {error: true};
+    if (results.length !== 1 || !results[0].documentId) return {error: "tab"};
+    if (c.documentId && c.documentId !== results[0].documentId) return {error: "tab"};
     c.documentId = results[0].documentId;
-    return results[0].result || {error: true};
+    return results[0].result || {error: "tab"};
   } catch {
-    return {error: true};
+    return {error: "tab"};
   }
 }
 
@@ -99,7 +101,11 @@ async function pump(c) {
         const result = await execute(c, request);
         if (connection !== c) return;
         await local(c, "/result", {id: request.id, ...result});
-        if (result.error) throw new Error("Instagram tab changed");
+        const operation = request.path.replace(/[0-9]+/g, "<id>");
+        const outcome = result.redirect ? "redirect (status hidden)" :
+          result.error ? "request failed" : "HTTP " + result.status + (result.json ? " (JSON)" : " (non-JSON)");
+        status("Connected. Last Instagram request: " + operation + " — " + outcome);
+        if (result.error) throw new Error("Instagram request failed");
       }
     } catch {
       if (connection === c) {
@@ -140,7 +146,7 @@ $("form").addEventListener("submit", async event => {
     if (typeof c.token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(c.token)) throw new Error();
     connection = c;
     controls();
-    status("Connected. Keep this page and your Instagram tab open.");
+    status("Connected. Waiting for Instagram account validation. Keep both tabs open.");
     void pump(c);
   } catch {
     controls();
