@@ -92,6 +92,7 @@ class Protocol(unittest.TestCase):
             ("https://other.test/", False), ("../accounts/current_user/", False),
             ("clips/user/", False), ("feed/reels_media/", True),
             ("accounts/current_user/", False), ("document/identity", True),
+            ("web/search/topsearch/", False), ("document/profile", True),
         ]:
             with self.subTest(path=path, post=post):
                 self.assertFalse(bridge.allowed(path, post))
@@ -99,6 +100,7 @@ class Protocol(unittest.TestCase):
                     self.b.request(path, post, {}, None)
         self.assertTrue(bridge.allowed("clips/user/", True))
         self.assertTrue(bridge.allowed("feed/reels_media/", False))
+        self.assertTrue(bridge.allowed("document/profile", False))
 
     def test_stale_extension_rejected_before_connection(self):
         self.assertEqual(self.send("/pair", {"protocol": 1}).status_code, 409)
@@ -236,6 +238,7 @@ class BrowserIntegration(unittest.TestCase):
         calls = []
         redirect_metadata = False
         bootstrap_id = "9"
+        profile_following = True
         with tempfile.TemporaryDirectory() as profile, sync_playwright() as pw:
             context = pw.chromium.launch_persistent_context(
                 profile, channel="chromium", headless=True,
@@ -255,7 +258,7 @@ class BrowserIntegration(unittest.TestCase):
                             ["OtherProfile", [], {"id": "57"}, 1],
                         ], "result": {"xig_user_by_username": {
                             "pk": "57", "username": "example", "is_private": True,
-                            "friendship_status": {"following": True},
+                            "friendship_status": {"following": profile_following},
                             "profile_pic_url": "https://test.cdninstagram.com/avatar.jpg",
                             "unrelated_token": "must-not-export"
                         }} if path == "/example/" else {}})
@@ -274,6 +277,15 @@ class BrowserIntegration(unittest.TestCase):
                         return
                     elif path == "/api/v1/highlights/57/highlights_tray/":
                         data = {"tray": [{"id": "highlight:11", "title": "Travel"}]}
+                    elif path == "/api/v1/feed/user/57/":
+                        data = {"items": [{"pk": "111", "code": "Bv",
+                                           "media_type": 1,
+                                           "user": {"pk": "57", "username": "example"},
+                                           "image_versions2": {"candidates": [
+                                               {"url": "https://test.cdninstagram.com/photo.jpg",
+                                                "width": 64, "height": 64}
+                                           ]}}],
+                                "more_available": False}
                     elif path == "/api/v1/feed/reels_media/":
                         if redirect_metadata:
                             r.fulfill(status=302, headers={"Location": api.WEB})
@@ -329,6 +341,40 @@ class BrowserIntegration(unittest.TestCase):
                         self.assertEqual(tree["_instagram"]["user"], {"pk": "57", "username": "example"})
                         self.assertNotIn("/api/v1/users/web_profile_info/", [p for p, _, _ in calls])
                         self.assertNotIn("/web/search/topsearch/", [p for p, _, _ in calls])
+                        # Exercise the actual archive worker, including a fresh
+                        # document-based profile lookup at download time, a feed
+                        # request and a separate CDN transfer without cookies.
+                        import io
+                        from PIL import Image
+                        image = io.BytesIO()
+                        Image.new("RGB", (64, 64)).save(image, format="JPEG")
+                        payload = image.getvalue()
+
+                        def cdn_request(session, method, url, **kwargs):
+                            self.assertEqual(url, "https://test.cdninstagram.com/photo.jpg")
+                            self.assertFalse(session.cookies)
+                            return Mock(status_code=200,
+                                        headers={"Content-Length": str(len(payload))},
+                                        iter_content=lambda _: iter([payload]))
+
+                        selected = [("Posts", "ig:Posts:", [])]
+                        with tempfile.TemporaryDirectory() as output, patch.object(
+                            api.PacedSession, "request", autospec=True, side_effect=cdn_request
+                        ):
+                            future = pool.submit(
+                                archive.download, api.WEB + "example/", selected, output,
+                                logs.append, tree["_instagram"], bridge.SOURCE,
+                            )
+                            deadline = time.monotonic() + 20
+                            while not future.done() and time.monotonic() < deadline:
+                                helper.wait_for_timeout(50)
+                            future.result(timeout=1)
+                            photos = list(Path(output).rglob("*.jpg"))
+                            self.assertEqual(len(photos), 1)
+                            self.assertEqual(photos[0].read_bytes(), payload)
+                            self.assertNotIn("unrelated_token", json.dumps(tree))
+                            self.assertIn("/api/v1/feed/user/57/", [p for p, _, _ in calls])
+                            self.assertNotIn("/api/v1/users/web_profile_info/", [p for p, _, _ in calls])
                         # New client uses the same browser connection without
                         # sending a new pairing code or exporting cookies.
                         def stories():

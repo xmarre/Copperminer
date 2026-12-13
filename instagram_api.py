@@ -428,7 +428,7 @@ class Client:
     def browser_api(self, path, post, params):
         if not instagram_bridge.allowed(path, post):
             raise Error("This operation is not supported by the browser connection.")
-        url = WEB + ("web/search/topsearch/" if path == "web/search/topsearch/" else "api/v1/" + path)
+        url = WEB + "api/v1/" + path
         # Only the allowlisted operation name, never query values, identifiers
         # or response contents, may appear in diagnostic messages.
         operation = re.sub(r"[0-9]+", "<id>", path)
@@ -582,8 +582,9 @@ class Client:
                         f"{exc} Open the exact target profile in regular Chrome, reload that page "
                         "and reconnect the extension. The legacy search fallback is not used in browser mode."
                     ) from None
-                user = (data.get("data") or {}).get("user")
-                if not user:
+                details = data.get("data")
+                user = details.get("user") if isinstance(details, dict) else None
+                if not isinstance(user, dict) or not user:
                     raise Unavailable(
                         "Instagram profile API returned no user. Open the exact target profile "
                         "in regular Chrome, reload that page and reconnect the extension."

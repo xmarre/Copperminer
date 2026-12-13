@@ -22,7 +22,7 @@ SOURCE = "existing chrome session"
 ORIGIN = re.compile(r"chrome-extension://[a-p]{32}\Z")
 # These are read-only metadata operations, including the POST-based clips feed.
 GET_PATH = re.compile(
-    r"(?:users/web_profile_info/|web/search/topsearch/|"
+    r"(?:users/web_profile_info/|"
     r"users/[0-9]+/info/|media/[0-9]+/info/|feed/user/[0-9]+/|"
     r"usertags/[0-9]+/feed/|highlights/[0-9]+/highlights_tray/|feed/reels_media/)\Z"
 )

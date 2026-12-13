@@ -33,7 +33,7 @@ async function local(c, path, body) {
 // Runs only in the explicitly selected Instagram document, in an isolated
 // extension world. No cookie values are returned to the extension or app.
 async function metadata(command) {
-  const getPath = /^(?:users\/web_profile_info\/|web\/search\/topsearch\/|users\/[0-9]+\/info\/|media\/[0-9]+\/info\/|feed\/user\/[0-9]+\/|usertags\/[0-9]+\/feed\/|highlights\/[0-9]+\/highlights_tray\/|feed\/reels_media\/)$/;
+  const getPath = /^(?:users\/web_profile_info\/|users\/[0-9]+\/info\/|media\/[0-9]+\/info\/|feed\/user\/[0-9]+\/|usertags\/[0-9]+\/feed\/|highlights\/[0-9]+\/highlights_tray\/|feed\/reels_media\/)$/;
   if (location.origin !== "https://www.instagram.com" ||
       /\/(?:accounts\/login|challenge|checkpoint|two_factor)(?:\/|$)/.test(location.pathname) ||
       !(command.post ? command.path === "clips/user/" :
@@ -173,8 +173,7 @@ async function metadata(command) {
     if (cookie("ds_user_id") !== command.viewer) return {error: "account"};
     return {status: 200, json: true, data: {source: "document", user}, retry_after: ""};
   }
-  const url = new URL(command.path === "web/search/topsearch/" ?
-    "/" + command.path : "/api/v1/" + command.path, location.origin);
+  const url = new URL("/api/v1/" + command.path, location.origin);
   const params = new URLSearchParams(command.params);
   const headers = {"Accept": "application/json", "X-IG-App-ID": "936619743392459",
                    "X-Requested-With": "XMLHttpRequest"};
