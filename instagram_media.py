@@ -384,17 +384,27 @@ def characteristics(path):
     """Read the actual file. Never fill missing measurements from the API."""
     if path.suffix != ".mp4":
         with Image.open(path) as im:
-            xmp = im.info.get("xmp", b"")
-            gainmap = bool(
-                im.info.get("mp") and (b"hdrgm:Version" in xmp or b"HDRGainMap" in xmp)
-            )
-            return dict(
+            info = dict(
                 width=im.width,
                 height=im.height,
-                hdr=gainmap,
                 mpf=bool(im.info.get("mp")),
                 icc=bool(im.info.get("icc_profile")),
             )
+            # Ultra HDR marks the primary XMP. Apple identifies its gain map
+            # in the auxiliary frame. MPF alone can also mean a stereo pair.
+            gainmap = info["mpf"] and b"hdrgm:Version" in im.info.get("xmp", b"")
+            if im.format == "MPO":
+                for index in range(1, im.n_frames):
+                    im.seek(index)
+                    xmp = im.info.get("xmp", b"")
+                    if (
+                        b"urn:com:apple:photo:2020:aux:hdrgainmap" in xmp
+                        or b"hdrgm:Version" in xmp
+                    ):
+                        gainmap = True
+                        break
+            info["hdr"] = gainmap
+            return info
     kinds = tracks(path)
     info = dict(video=b"vide" in kinds, audio=b"soun" in kinds)
     binary = shutil.which("ffprobe")

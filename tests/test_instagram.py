@@ -302,6 +302,22 @@ class Storage(unittest.TestCase):
         client.start()
         self.addCleanup(client.stop)
 
+    def test_auxiliary_gainmap_identification(self):
+        for hdr in (False, True):
+            aux = Image.new("RGB", (16, 12))
+            if hdr:
+                aux.encoderinfo = {
+                    "xmp": b"<apdi:AuxiliaryImageType>urn:com:apple:photo:2020:aux:hdrgainmap</apdi:AuxiliaryImageType>"
+                }
+            path = self.root / "pair.jpg"
+            Image.new("RGB", (32, 24)).save(
+                path, format="MPO", save_all=True, append_images=[aux]
+            )
+            info = media.characteristics(path)
+            self.assertTrue(info["mpf"])
+            self.assertEqual(info["hdr"], hdr)
+            self.assertEqual((info["width"], info["height"]), (32, 24))
+
     def test_quality_and_gainmap_bytes(self):
         item = photo(7)
         item["image_versions2"]["candidates"] = [
