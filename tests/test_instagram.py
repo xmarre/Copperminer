@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -402,6 +403,129 @@ class Storage(unittest.TestCase):
         )
         self.assertTrue(list(self.root.rglob("4_01_2.jpg")))
 
+    def test_video_families_and_rates(self):
+        prog = dict(
+            url=CDN + "movie", width=720, height=1280, codecs="avc1.42", bitrate=100
+        )
+        for manifest in (
+            "<bad",
+            "<MPD><Period/><Period/></MPD>",
+            "<MPD><Period><ContentProtection/></Period></MPD>",
+        ):
+            item = dict(
+                media_type=2, video_versions=[prog], video_dash_manifest=manifest
+            )
+            self.assertEqual(media.choose(item)[0]["url"], prog["url"])
+            with self.assertRaises(api.Error):
+                media.choose(dict(item, video_versions=[]))
+        other = dict(prog, url=CDN + "other", codecs="vp09", bitrate=10000)
+        item = dict(media_type=2, video_versions=[prog, other])
+        self.assertEqual(media.choose(item)[0]["url"], prog["url"])
+        other["frameRate"] = "60000/1001"
+        self.assertEqual(media.choose(item)[0]["url"], other["url"])
+        self.assertAlmostEqual(media.fps(other), 59.94, places=2)
+
+    @unittest.skipUnless(media.ffmpeg(), "requires FFmpeg")
+    def test_progressive_audio_invariant(self):
+        video = self.root / "video.mp4"
+        sound = self.root / "sound.mp4"
+        for source, target, codec in [
+            ("color=size=64x64:rate=30:duration=1", video, "mpeg4"),
+            ("sine=duration=1", sound, "aac"),
+        ]:
+            subprocess.run(
+                [
+                    media.ffmpeg(),
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    source,
+                    "-c",
+                    codec,
+                    str(target),
+                ],
+                check=True,
+            )
+        manifest = f"""<MPD><Period><AdaptationSet contentType="audio">
+        <Representation><BaseURL>{CDN}audio</BaseURL></Representation></AdaptationSet></Period></MPD>"""
+        item = dict(
+            media_type=2,
+            video_versions=[dict(url=CDN + "video")],
+            video_dash_manifest=manifest,
+        )
+        self.c.request.side_effect = lambda url, **kw: stream(
+            (sound if url.endswith("audio") else video).read_bytes()
+        )
+        facts = {}
+        joined = media.transfer(self.c, item, self.base, (0, 0), verified=facts)
+        self.assertTrue(facts["audio"] and facts["video"])
+        if shutil.which("ffprobe"):
+            self.assertEqual(
+                (facts["width"], facts["height"], facts["fps"]), (64, 64, 30)
+            )
+        complete = joined.read_bytes()
+        self.c.request.reset_mock()
+        self.c.request.side_effect = lambda *a, **kw: stream(complete)
+        with patch.object(media, "ffmpeg", return_value=None):
+            media.transfer(self.c, item, self.base, (0, 0))
+        self.assertEqual(joined.read_bytes(), complete)
+        self.c.request.assert_called_once()
+        self.c.request.side_effect = lambda *a, **kw: stream(video.read_bytes())
+        with self.assertRaises(api.Error):
+            media.transfer(self.c, item, self.base, (0, 0))
+        self.assertEqual(joined.read_bytes(), complete)
+        item["video_dash_manifest"] = "<invalid"
+        item["has_audio"] = True
+        self.c.request.side_effect = [stream(video.read_bytes()), stream(complete)]
+        item["video_versions"].append(dict(url=CDN + "complete"))
+        self.assertEqual(
+            media.transfer(self.c, item, self.base, (0, 0)).read_bytes(), complete
+        )
+
+    def test_reuse_filter_and_actual_quality(self):
+        tree = archive.discover(ROOT, self.log.append)
+        item = photo(1)
+        item["image_versions2"]["candidates"][0].update(
+            width=1200, height=900, is_hdr=True
+        )
+        self.c.pages = Mock(return_value=[[item]])
+
+        def run(category, minimum):
+            selected = [a for a in select(tree) if a[0] == category]
+            archive.download(
+                ROOT,
+                selected,
+                self.root,
+                self.log.append,
+                tree["_instagram"],
+                minimum=minimum,
+            )
+
+        run("Posts", (0, 0))
+        run("Tagged", (64, 64))
+        self.assertEqual(self.c.request.call_count, 1)
+        self.assertFalse(list(self.root.rglob("Tagged/*.jpg")))
+        self.assertTrue(list(self.root.rglob("Posts/*.jpg")))
+        with closing(
+            sqlite3.connect(self.root / "Instagram" / ".instagram.sqlite3")
+        ) as db:
+            facts = json.loads(db.execute("select facts from verified").fetchone()[0])
+            self.assertEqual(
+                (facts["width"], facts["height"], facts["hdr"]), (32, 24, False)
+            )
+        item["image_versions2"]["candidates"] = [
+            dict(url=CDN + "better", width=128, height=96)
+        ]
+        buf = io.BytesIO()
+        Image.new("RGB", (128, 96)).save(buf, format="JPEG")
+        self.c.request.side_effect = lambda *a, **kw: stream(buf.getvalue())
+        run("Tagged", (64, 64))
+        self.assertEqual(
+            next(self.root.rglob("Tagged/*.jpg")).read_bytes(), buf.getvalue()
+        )
+
     def test_stories_first_overlap_and_renames(self):
         tree = archive.discover(ROOT, self.log.append)
         self.c.stories = Mock(return_value=[photo(1)])
@@ -580,11 +704,26 @@ class Storage(unittest.TestCase):
         with self.assertRaisesRegex(api.Error, "account"):
             archive.download(ROOT, select(tree), self.root, print, tree["_instagram"])
 
+    def test_old_quality_migration(self):
+        with closing(sqlite3.connect(self.root / ".instagram.sqlite3")) as db:
+            db.executescript(
+                "create table quality(path text,rank text); insert into quality values('img.jpg','[true,true,90000,0]'); pragma user_version=2;"
+            )
+        with closing(archive.database(self.root)) as db:
+            self.assertEqual(
+                db.execute("select count(*) from verified").fetchone()[0], 0
+            )
+            self.assertIsNone(
+                db.execute(
+                    "select name from sqlite_master where name='quality'"
+                ).fetchone()
+            )
+
     def test_schema(self):
         with closing(sqlite3.connect(self.root / ".instagram.sqlite3")) as db:
             db.execute("pragma user_version=1")
         with closing(archive.database(self.root)) as db:
-            self.assertEqual(db.execute("pragma user_version").fetchone()[0], 2)
+            self.assertEqual(db.execute("pragma user_version").fetchone()[0], 3)
             db.execute("pragma user_version=999")
         with self.assertRaises(api.Error):
             archive.database(self.root)

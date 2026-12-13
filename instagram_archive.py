@@ -24,7 +24,13 @@ from instagram_api import (
     pk,
     sequence,
 )
-from instagram_media import choose, score, transfer
+from instagram_media import (
+    characteristics,
+    choose,
+    measured_rank,
+    needs_upgrade,
+    transfer,
+)
 
 LOCK = threading.Lock()
 PRIORITY = [
@@ -255,7 +261,7 @@ def database(root):
     root.mkdir(exist_ok=True, parents=True)
     db = sqlite3.connect(root / ".instagram.sqlite3")
     version = db.execute("pragma user_version").fetchone()[0]
-    if version not in (0, 1, 2):
+    if version not in (0, 1, 2, 3):
         db.close()
         raise Error("Unsupported Instagram index version. Update Copperminer.")
     db.executescript("""
@@ -264,9 +270,17 @@ def database(root):
       CREATE INDEX IF NOT EXISTS by_media ON files(id);
       CREATE TABLE IF NOT EXISTS scans(id TEXT PRIMARY KEY, head TEXT);
       CREATE TABLE IF NOT EXISTS posts(scope TEXT, pid TEXT, members TEXT, PRIMARY KEY(scope,pid));
-      CREATE TABLE IF NOT EXISTS quality(path TEXT PRIMARY KEY, rank TEXT);
-      PRAGMA user_version=2;
+      CREATE TABLE IF NOT EXISTS verified(path TEXT PRIMARY KEY, facts TEXT NOT NULL);
+
     """)
+    if version < 3:
+        # Legacy ranks were API predictions. Reinspect local files on demand.
+        with db:
+            db.execute("begin immediate")
+            db.execute("drop table if exists quality")
+            db.execute("delete from scans")
+            db.execute("delete from posts")
+            db.execute("pragma user_version=3")
     return db
 
 
@@ -299,29 +313,45 @@ class Archive:
         path.mkdir(parents=True, exist_ok=True)
         return path
 
-    def existing(self, identity, rank=(), preferred=None):
-        best = None
-        best_rank = ()
+    def existing(self, identity, preferred):
+        matches = []
         for path, size, stored in self.db.execute(
-            "select path,size,rank from files left join quality using(path) where id=? order by files.rowid desc",
+            "select path,size,facts from files left join verified using(path) where id=?",
             (identity,),
         ):
-            quality = tuple(json.loads(stored)) if stored else ()
-            if (stored and rank > quality) or quality < best_rank:
-                continue
             file = self.root / path
-            if (
+            if not (
                 file.resolve().is_relative_to(self.root)
                 and file.is_file()
                 and file.stat().st_size == size
             ):
-                if (
-                    best is None
-                    or quality > best_rank
-                    or file.with_suffix("") == preferred
-                ):
-                    best, best_rank = file, quality
-        return best
+                continue
+            if stored:
+                info = json.loads(stored)
+            else:
+                try:
+                    info = characteristics(file)
+                except (Error, OSError):
+                    continue
+                self.db.execute(
+                    "insert or replace into verified values(?,?)",
+                    (path, json.dumps(info)),
+                )
+            matches.append((file, info))
+        return max(
+            matches,
+            key=lambda pair: (
+                measured_rank(pair[1]),
+                bool(pair[1].get("audio")),
+                pair[0].with_suffix("") == preferred,
+            ),
+            default=(None, None),
+        )
+
+    def filtered(self, info):
+        return not info.get("video") and (
+            info["width"] < self.minimum[0] or info["height"] < self.minimum[1]
+        )
 
     def store(self, folder, category, key, name, post, item, index):
         pid, mid = pk(post), pk(item)
@@ -336,9 +366,12 @@ class Archive:
         if os.name == "nt" and len(str(base)) > 245:
             raise Error("Select a shorter Instagram output path.")
         row, _ = choose(item)
-        rank = score(row)[:4]
-        existing = self.existing(identity, rank, base)
-        if existing:
+        existing, previous = self.existing(identity, base)
+        if existing and not needs_upgrade(row, previous):
+            if self.filtered(previous):
+                self.skipped += 1
+                return
+            verified = previous
             dest = base.with_suffix(existing.suffix)
             if dest != existing and (not dest.exists() or not dest.samefile(existing)):
                 # A higher quality copy may have superseded this album's link.
@@ -357,16 +390,18 @@ class Archive:
                     os.replace(tmp, dest)
                 finally:
                     tmp.unlink(missing_ok=True)
-            existing_rank = self.db.execute(
-                "select rank from quality where path=?",
-                (str(existing.relative_to(self.root)),),
-            ).fetchone()
-            if existing_rank:
-                rank = tuple(json.loads(existing_rank[0]))
             self.reused += 1
         else:
+            verified = {}
             try:
-                dest = transfer(self.c, item, base, self.minimum)
+                dest = transfer(
+                    self.c,
+                    item,
+                    base,
+                    self.minimum,
+                    verified=verified,
+                    previous=previous,
+                )
             except Expired:
                 self.c.log("Refreshing expired media URL.")
                 if category in ("Stories", "Highlights"):
@@ -391,8 +426,14 @@ class Archive:
                 replacement = next((x for x in parts(fresh) if pk(x) == mid), None)
                 if not replacement or pk(fresh) != pid:
                     raise Error("Media changed during URL refresh.")
-                rank = score(choose(replacement)[0])[:4]
-                dest = transfer(self.c, replacement, base, self.minimum)
+                dest = transfer(
+                    self.c,
+                    replacement,
+                    base,
+                    self.minimum,
+                    verified=verified,
+                    previous=previous,
+                )
             if not dest:
                 self.skipped += 1
                 return
@@ -402,8 +443,8 @@ class Archive:
             (identity, str(dest.relative_to(self.root)), dest.stat().st_size),
         )
         self.db.execute(
-            "insert or replace into quality values(?,?)",
-            (str(dest.relative_to(self.root)), json.dumps(rank)),
+            "insert or replace into verified values(?,?)",
+            (str(dest.relative_to(self.root)), json.dumps(verified)),
         )
         self.db.commit()
         if self.sidecars:
@@ -421,8 +462,8 @@ class Archive:
                 if code and category in ("Posts", "Reels", "Tagged")
                 else None,
                 highlight=name if category == "Highlights" else None,
-                width=item.get("original_width"),
-                height=item.get("original_height"),
+                width=verified.get("width"),
+                height=verified.get("height"),
             )
             with NamedTemporaryFile(dir=folder, delete=False) as sidecar:
                 tmp = Path(sidecar.name)
@@ -471,9 +512,10 @@ class Archive:
                 members = json.loads(cached[0])
                 for i, mid in enumerate(members, 1):
                     base = folder / f"{pid}_{i:02}_{mid}"
-                    file = self.existing("media:" + mid)
+                    file, info = self.existing("media:" + mid, base)
                     if (
                         not file
+                        or self.filtered(info)
                         or not base.with_suffix(file.suffix).is_file()
                         or base.with_suffix(file.suffix).stat().st_size
                         != file.stat().st_size

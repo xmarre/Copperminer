@@ -1,11 +1,15 @@
 """Representation selection and local, lossless Instagram media transfers."""
 
+import json
 import os
 import shutil
 import struct
 import subprocess
+from fractions import Fraction
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
 from xml.etree.ElementTree import ParseError
 
 import requests
@@ -13,7 +17,32 @@ from defusedxml.common import DefusedXmlException
 from defusedxml.ElementTree import fromstring
 from PIL import Image
 
-from instagram_api import Error, PacingCancelled, cdn, check
+from instagram_api import Error, Expired, Intervention, PacingCancelled, cdn, check
+
+
+def fps(row):
+    try:
+        rate = float(
+            Fraction(
+                str(
+                    row.get("frameRate") or row.get("fps") or row.get("frame_rate") or 0
+                )
+            )
+        )
+        return round(rate, 3) if 0 < rate < 1000 else 0
+    except (ValueError, ZeroDivisionError, OverflowError):
+        return 0
+
+
+def codec(row):
+    name = str(row.get("codec") or row.get("codecs") or "").lower().split(".")[0]
+    return {
+        "avc1": "h264",
+        "hev1": "hevc",
+        "hvc1": "hevc",
+        "vp09": "vp9",
+        "av01": "av1",
+    }.get(name, name)
 
 
 def score(row):
@@ -38,7 +67,7 @@ def score(row):
         not row.get("is_preview"),
         hdr,
         int(row.get("width") or 0) * int(row.get("height") or 0),
-        int(row.get("bandwidth") or row.get("bitrate") or 0),
+        fps(row),
         int(row.get("type") or 0) if str(row.get("type")).isdigit() else 0,
     )
 
@@ -54,11 +83,21 @@ def dash(manifest):
     ):
         raise Error("Unsupported multi-period or protected video.")
     for group in root.findall(".//{*}AdaptationSet"):
-        if group.find("{*}SegmentTemplate") is not None:
+        if any(
+            group.find("{*}" + tag) is not None
+            for tag in ("SegmentTemplate", "SegmentList")
+        ):
             continue
         for rep in group.findall("{*}Representation"):
             url = rep.findtext("{*}BaseURL")
-            if not url or not cdn(url) or rep.find("{*}SegmentTemplate") is not None:
+            if (
+                not url
+                or not cdn(url)
+                or any(
+                    rep.find("{*}" + tag) is not None
+                    for tag in ("SegmentTemplate", "SegmentList")
+                )
+            ):
                 continue
             row = {**group.attrib, **rep.attrib, "url": url}
             kind = row.get("mimeType", "").split("/")[0] or row.get("contentType")
@@ -66,41 +105,88 @@ def dash(manifest):
                 yield kind, row
 
 
+def bitrate(row):
+    return int(row.get("bandwidth") or row.get("bitrate") or 0)
+
+
+def ordered(rows):
+    # Compare bitrate only within a known codec family. Use source order
+    # between families when measured dimensions and frame rates tie.
+    families = {}
+    for i, row in enumerate(rows):
+        family = codec(row) or i
+        families.setdefault(family, i)
+    return sorted(
+        enumerate(rows),
+        key=lambda pair: (
+            *score(pair[1])[:4],
+            bool(codec(pair[1])),
+            -families[codec(pair[1]) or pair[0]],
+            bitrate(pair[1]) if codec(pair[1]) else 0,
+            score(pair[1])[4],
+        ),
+        reverse=True,
+    )
+
+
+def video_options(item):
+    videos = [
+        dict(v, dash=False)
+        for v in (item.get("video_versions") or [])
+        if v.get("url") and cdn(v["url"])
+    ]
+    if item.get("video_url") and cdn(item["video_url"]):
+        videos.append({"url": item["video_url"], "dash": False})
+    audio = []
+    if item.get("video_dash_manifest"):
+        try:
+            rows = list(dash(item["video_dash_manifest"]))
+        except (Error, ValueError, TypeError):
+            if not videos:
+                raise Error("Unsupported DASH and no progressive video.") from None
+            rows = []
+        for kind, row in rows:
+            if kind == "audio":
+                audio.append(row)
+            else:
+                videos.append(dict(row, dash=True))
+    sound = ordered(audio)[0][1] if audio else None
+    required = bool(
+        sound
+        or item.get("has_audio")
+        or any(v.get("has_audio") is True for v in videos)
+    )
+    usable = []
+    for row in videos:
+        if (
+            row["dash"]
+            and not sound
+            and (required or item.get("has_audio") is not False)
+        ):
+            continue
+        if not row.get("width"):
+            row = dict(
+                row,
+                width=item.get("original_width"),
+                height=item.get("original_height"),
+            )
+        usable.append(dict(row, requires_audio=required))
+    if not usable:
+        raise Error("No usable video and audio representation.")
+    return [v for _, v in ordered(usable)], sound
+
+
 def choose(item):
     if item.get("direct"):
         return {"url": item["direct"]}, None
-    videos = list(item.get("video_versions") or [])
-    if item.get("media_type") == 2 or videos or item.get("video_dash_manifest"):
-        if item.get("video_url"):
-            videos.append({"url": item["video_url"]})
-        audio = []
-        if item.get("video_dash_manifest"):
-            for kind, row in dash(item["video_dash_manifest"]):
-                if kind == "audio":
-                    audio.append(row)
-                else:
-                    videos.append(dict(row, dash=True))
-        audio = max(audio, key=score, default=None)
-        usable = [
-            v
-            for v in videos
-            if cdn(v["url"])
-            and (not v.get("dash") or audio or item.get("has_audio") is False)
-        ]
-        if not usable:
-            raise Error("No usable video and audio representation.")
-
-        def quality(v):
-            if not v.get("dash") and not v.get("width"):
-                v = dict(
-                    v,
-                    width=item.get("original_width"),
-                    height=item.get("original_height"),
-                )
-            return (*score(v)[:4], not v.get("dash"), score(v)[4])
-
-        best = max(usable, key=quality)
-        return best, audio if best.get("dash") else None
+    if (
+        item.get("media_type") == 2
+        or item.get("video_versions")
+        or item.get("video_dash_manifest")
+        or item.get("video_url")
+    ):
+        rows, audio = video_options(item)
+        return rows[0], audio
     photos = list((item.get("image_versions2") or {}).get("candidates") or [])
     photos.extend(item.get("display_resources") or [])
     if item.get("display_url"):
@@ -285,35 +371,164 @@ def inspect_file(path, video, has_audio, minimum):
     return ext if w >= minimum[0] and h >= minimum[1] else None
 
 
-def transfer(client, item, base, minimum):
-    row, audio = choose(item)
-    if audio and not ffmpeg():
-        raise Error(
-            "Install FFmpeg to preserve separate Instagram video and audio tracks."
-        )
-    with TemporaryDirectory(dir=base.parent, prefix=".ig-") as tmp:
-        path = Path(tmp) / "media"
-        fetch(client, row, path)
-        if audio:
-            sound = Path(tmp) / "audio"
-            fetch(client, audio, sound)
-            if b"vide" not in tracks(path) or b"soun" not in tracks(sound):
-                raise Error("Invalid DASH tracks.")
-            target = Path(tmp) / "joined.mp4"
-            mux(path, sound, target, client.stop)
-            path = target
-        try:
-            ext = inspect_file(
-                path,
-                item.get("media_type") == 2 or bool(item.get("video_versions")),
-                audio or item.get("has_audio"),
-                minimum,
+def characteristics(path):
+    """Read the actual file. Never fill missing measurements from the API."""
+    if path.suffix != ".mp4":
+        with Image.open(path) as im:
+            xmp = im.info.get("xmp", b"")
+            gainmap = bool(
+                im.info.get("mp") and (b"hdrgm:Version" in xmp or b"HDRGainMap" in xmp)
             )
+            return dict(
+                width=im.width,
+                height=im.height,
+                hdr=gainmap,
+                mpf=bool(im.info.get("mp")),
+                icc=bool(im.info.get("icc_profile")),
+            )
+    kinds = tracks(path)
+    info = dict(video=b"vide" in kinds, audio=b"soun" in kinds)
+    binary = shutil.which("ffprobe")
+    if binary:
+        args = [
+            binary,
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            "mov",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_name,width,height,avg_frame_rate,color_transfer,bit_rate",
+            "-of",
+            "json",
+            str(path),
+        ]
+        try:
+            result = subprocess.run(
+                args,
+                timeout=10,
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            stream = json.loads(result.stdout)["streams"][0]
+            info.update(
+                width=stream["width"],
+                height=stream["height"],
+                codec=stream["codec_name"],
+                fps=fps(dict(fps=stream.get("avg_frame_rate"))),
+                hdr=stream.get("color_transfer") in ("smpte2084", "arib-std-b67"),
+                bitrate=int(stream.get("bit_rate") or 0),
+            )
+        except (OSError, ValueError, subprocess.SubprocessError, KeyError, IndexError):
+            pass
+    return info
+
+
+def measured_rank(info):
+    return (
+        bool(info.get("hdr")),
+        info.get("width", 0) * info.get("height", 0),
+        fps(info),
+    )
+
+
+def signature(row):
+    # Ignore rotating query strings. This only identifies a previous attempt.
+    key = [urlsplit(row["url"]).path, score(row), codec(row), bitrate(row)]
+    return sha256(json.dumps(key).encode()).hexdigest()
+
+
+def needs_upgrade(row, info):
+    if row.get("requires_audio") and not info.get("audio"):
+        return True
+    if info.get("source") == signature(row):
+        return False
+    advertised = score(row)[1:4]
+    measured = measured_rank(info)
+    if advertised != measured:
+        return advertised > measured
+    return bool(
+        codec(row)
+        and codec(row) == codec(info)
+        and bitrate(info)
+        and bitrate(row) > bitrate(info)
+    )
+
+
+def fetch_video(client, item, tmp):
+    rows, audio = video_options(item)
+    path = tmp / "video"
+    sound = tmp / "audio"
+    last_error = None
+    for row in rows:
+        try:
+            if row["dash"] and audio and not ffmpeg():
+                raise Error("FFmpeg is required for separate audio.")
+            fetch(client, row, path)
+            kinds = tracks(path)
+            if b"vide" not in kinds:
+                raise Error("Missing video track.")
+            if row["requires_audio"] and b"soun" not in kinds:
+                if not audio or not ffmpeg():
+                    raise Error("Missing audio track or FFmpeg.")
+                fetch(client, audio, sound)
+                if b"soun" not in tracks(sound):
+                    raise Error("Invalid DASH audio.")
+                joined = tmp / "joined.mp4"
+                joined.unlink(missing_ok=True)
+                mux(path, sound, joined, client.stop)
+                if not {b"vide", b"soun"} <= tracks(joined):
+                    raise Error("Incomplete muxed video.")
+                return joined, row
+            return path, row
+        except (Intervention, Expired):
+            raise
+        except Error as exc:
+            last_error = exc
+    raise last_error
+
+
+def transfer(client, item, base, minimum, *, verified=None, previous=None):
+    with TemporaryDirectory(dir=base.parent, prefix=".ig-") as tmp:
+        tmp = Path(tmp)
+        video = bool(
+            item.get("media_type") == 2
+            or item.get("video_versions")
+            or item.get("video_dash_manifest")
+            or item.get("video_url")
+        )
+        if video:
+            path, row = fetch_video(client, item, tmp)
+        else:
+            row, _ = choose(item)
+            path = tmp / "media"
+            fetch(client, row, path)
+        try:
+            ext = inspect_file(path, video, row.get("requires_audio"), minimum)
         except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
             raise Error("Invalid or truncated Instagram media.") from None
         if not ext:
             return None
-        check(client.stop)
         dest = base.with_suffix(ext)
+        if verified is not None:
+            candidate = tmp / ("verified" + ext)
+            path.rename(candidate)
+            path = candidate
+            info = characteristics(path)
+            info["source"] = signature(row)
+            if previous and (
+                measured_rank(info) < measured_rank(previous)
+                or (previous.get("audio") and not info.get("audio"))
+            ):
+                raise Error(
+                    "Replacement would lose verified quality or audio. Existing file retained."
+                )
+            verified.update(info)
+        check(client.stop)
         os.replace(path, dest)
         return dest
