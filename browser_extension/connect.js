@@ -69,10 +69,10 @@ async function metadata(command) {
         const node = stack.pop();
         if (!node || typeof node !== "object") continue;
         if (Array.isArray(node)) {
-          if (node[0] === "CurrentUserInitialData" && node[2] &&
+          if (node[0] === "PolarisViewer" && node[2] &&
               typeof node[2] === "object") {
-            add(node[2].IG_USER_EIMU);
-            add(node[2].IG_USER_ID);
+            add(node[2].id);
+            add(node[2].data?.id);
           }
           if (node[0] === "XIGSharedData" && node[2] &&
               typeof node[2] === "object") {
@@ -90,7 +90,7 @@ async function metadata(command) {
     for (const script of document.querySelectorAll('script[type="application/json"]')) {
       const text = script.textContent || "";
       if (text.length > 12 * 1024 * 1024 ||
-          !(text.includes('"CurrentUserInitialData"') || text.includes('"XIGSharedData"'))) continue;
+          !(text.includes('"PolarisViewer"') || text.includes('"XIGSharedData"'))) continue;
       try { inspect(JSON.parse(text)); } catch {}
     }
     if (ids.size !== 1 || !ids.has(current)) return {error: "identity"};

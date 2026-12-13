@@ -212,7 +212,10 @@ class BrowserIntegration(unittest.TestCase):
                     path = urlsplit(r.request.url).path
                     if path == "/":
                         bootstrap = json.dumps({"define": [
-                            ["CurrentUserInitialData", [], {"IG_USER_EIMU": bootstrap_id}, 270],
+                            ["PolarisViewer", [], {"id": bootstrap_id,
+                              "data": {"id": bootstrap_id, "username": "viewer"}}, 270],
+                            ["XIGSharedData", [], {"native": {"config": {"viewerId": bootstrap_id}}}, 271],
+                            ["CurrentUserInitialData", [], {"IG_USER_EIMU": "123456"}, 272],
                             ["OtherProfile", [], {"id": "57"}, 1],
                         ]})
                         r.fulfill(status=200, content_type="text/html",
