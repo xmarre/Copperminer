@@ -428,7 +428,7 @@ class Client:
     def browser_api(self, path, post, params):
         if not instagram_bridge.allowed(path, post):
             raise Error("This operation is not supported by the browser connection.")
-        url = WEB + ("web/search/topsearch/" if path == "web/search/topsearch/" else "api/v1/" + path)
+        url = WEB + "api/v1/" + path
         # Only the allowlisted operation name, never query values, identifiers
         # or response contents, may appear in diagnostic messages.
         operation = re.sub(r"[0-9]+", "<id>", path)
@@ -539,8 +539,57 @@ class Client:
             )
         return result
 
+    def browser_profile(self, name):
+        """Read a matching profile from the authorized, selected document."""
+        try:
+            status, _, data, is_json = self.bridge.request(
+                "document/profile", False, {"username": name}, self.stop, self.viewer
+            )
+        except instagram_bridge.BridgeError as exc:
+            raise Intervention(f"Instagram browser profile: {exc}") from None
+        if status != 200 or not is_json or not isinstance(data, dict):
+            raise Error("Invalid browser profile response. Reload the Copperminer extension.")
+        if data.get("source") != "document":
+            raise Error("Invalid browser profile source.")
+        user = data.get("user")
+        if user is None:
+            reason = data.get("reason")
+            if reason not in ("different_page", "no_profile_data"):
+                raise Error("Invalid browser profile response.")
+            return None
+        if (not isinstance(user, dict)
+                or str(user.get("username", "")).lower() != name.lower()
+                or type(user.get("is_private")) is not bool):
+            raise Error("Invalid profile metadata in the selected Instagram document.")
+        uid = pk(user)
+        if user["is_private"] and uid != self.viewer and user.get("followed_by_viewer") is not True:
+            raise Intervention(
+                "The selected Instagram document does not establish access to this private profile. "
+                "Open the profile in the signed-in Chrome tab and verify that its posts are accessible."
+            )
+        self.log("Instagram profile identified from the selected Chrome document.")
+        return user
+
     def profile(self, name):
-        if self.viewer:
+        if self.bridge is not None:
+            user = self.browser_profile(name)
+            if user is None:
+                self.log("Matching profile metadata not found in the selected document; checking Instagram's profile API.")
+                try:
+                    data = self.api("users/web_profile_info/", username=name)
+                except Unavailable as exc:
+                    raise Unavailable(
+                        f"{exc} Open the exact target profile in regular Chrome, reload that page "
+                        "and reconnect the extension. The legacy search fallback is not used in browser mode."
+                    ) from None
+                details = data.get("data")
+                user = details.get("user") if isinstance(details, dict) else None
+                if not isinstance(user, dict) or not user:
+                    raise Unavailable(
+                        "Instagram profile API returned no user. Open the exact target profile "
+                        "in regular Chrome, reload that page and reconnect the extension."
+                    )
+        elif self.viewer:
             try:
                 user = (
                     self.api("users/web_profile_info/", username=name).get("data") or {}

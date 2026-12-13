@@ -33,11 +33,11 @@ async function local(c, path, body) {
 // Runs only in the explicitly selected Instagram document, in an isolated
 // extension world. No cookie values are returned to the extension or app.
 async function metadata(command) {
-  const getPath = /^(?:users\/web_profile_info\/|web\/search\/topsearch\/|users\/[0-9]+\/info\/|media\/[0-9]+\/info\/|feed\/user\/[0-9]+\/|usertags\/[0-9]+\/feed\/|highlights\/[0-9]+\/highlights_tray\/|feed\/reels_media\/)$/;
+  const getPath = /^(?:users\/web_profile_info\/|users\/[0-9]+\/info\/|media\/[0-9]+\/info\/|feed\/user\/[0-9]+\/|usertags\/[0-9]+\/feed\/|highlights\/[0-9]+\/highlights_tray\/|feed\/reels_media\/)$/;
   if (location.origin !== "https://www.instagram.com" ||
       /\/(?:accounts\/login|challenge|checkpoint|two_factor)(?:\/|$)/.test(location.pathname) ||
       !(command.post ? command.path === "clips/user/" :
-        command.path === "document/identity" || getPath.test(command.path))) {
+        ["document/identity", "document/profile"].includes(command.path) || getPath.test(command.path))) {
     return {error: "tab"};
   }
   const cookie = name => {
@@ -107,8 +107,87 @@ async function metadata(command) {
   // The identity probe pins the account as well as the browser document.
   // Losing the identity cookie must stop requests, not relax the check.
   if (!command.viewer || current !== command.viewer) return {error: "account"};
-  const url = new URL(command.path === "web/search/topsearch/" ?
-    "/" + command.path : "/api/v1/" + command.path, location.origin);
+  if (command.path === "document/profile") {
+    const username = command.params?.username;
+    if (typeof username !== "string" || !/^[a-zA-Z0-9._]{1,30}$/.test(username)) return {error: "tab"};
+    const missing = reason => ({
+      status: 200, json: true, data: {source: "document", user: null, reason}, retry_after: "",
+    });
+    // The target must be the actual profile currently loaded. Never treat a
+    // suggested profile, a search result or the logged-in viewer as the target.
+    const parts = location.pathname.split("/").filter(Boolean);
+    if (parts.length !== 1 || parts[0].toLowerCase() !== username.toLowerCase()) {
+      return missing("different_page");
+    }
+    const matches = [];
+    function idValue(value) {
+      if (typeof value === "number" && !Number.isSafeInteger(value)) return null;
+      if (typeof value !== "string" && typeof value !== "number") return null;
+      const id = String(value);
+      return /^[1-9][0-9]{0,29}$/.test(id) ? id : null;
+    }
+    for (const script of document.querySelectorAll('script[type="application/json"]')) {
+      const text = script.textContent || "";
+      if (text.length > 12 * 1024 * 1024 || !text.includes('"xig_user_by_username"')) continue;
+      let root;
+      try { root = JSON.parse(text); } catch { continue; }
+      const stack = [root];
+      while (stack.length) {
+        const node = stack.pop();
+        if (!node || typeof node !== "object") continue;
+        const user = node.xig_user_by_username;
+        if (user && typeof user === "object" &&
+            typeof user.username === "string" && user.username.toLowerCase() === username.toLowerCase()) {
+          matches.push(user);
+        }
+        for (const child of Object.values(node)) if (child && typeof child === "object") stack.push(child);
+      }
+    }
+    const ids = new Set(matches.map(user => idValue(user.pk ?? user.id)).filter(Boolean));
+    const valid = matches.filter(user => ids.has(idValue(user.pk ?? user.id)));
+    if (ids.size !== 1 || !valid.length) return missing("no_profile_data");
+    const privacy = new Set(valid.map(user => user.is_private).filter(v => typeof v === "boolean"));
+    if (privacy.size !== 1) return missing("no_profile_data");
+    const follow = new Set(valid.flatMap(user =>
+      [user.followed_by_viewer, user.friendship_status?.following]).filter(v => typeof v === "boolean"));
+    // A conflicting follow flag is never positive authorization.
+    const following = follow.size === 1 && follow.has(true);
+    const user = {pk: [...ids][0], username: valid[0].username,
+                  is_private: [...privacy][0], followed_by_viewer: following};
+    // Transfer only the profile fields required by the archive. Do not send
+    // the whole embedded response, arbitrary profile metadata or credentials.
+    function imageURL(value) {
+      if (typeof value !== "string") return false;
+      try {
+        const url = new URL(value);
+        return url.protocol === "https:" && !url.username && !url.password &&
+          (!url.port || url.port === "443") &&
+          /\.(?:cdninstagram\.com|fbcdn\.net)$/.test(url.hostname);
+      } catch { return false; }
+    }
+    const versions = new Map();
+    function addImage(value) {
+      if (!value || !imageURL(value.url)) return;
+      const image = {url: value.url};
+      for (const key of ["width", "height"]) {
+        if (Number.isSafeInteger(value[key]) && value[key] > 0) image[key] = value[key];
+      }
+      versions.set(image.url, image);
+    }
+    for (const source of valid) {
+      for (const key of ["profile_pic_url", "profile_pic_url_hd"]) {
+        if (!user[key] && imageURL(source[key])) user[key] = source[key];
+      }
+      addImage(source.hd_profile_pic_url_info);
+      if (Array.isArray(source.hd_profile_pic_versions)) {
+        for (const value of source.hd_profile_pic_versions) addImage(value);
+      }
+    }
+    if (versions.size) user.hd_profile_pic_versions = [...versions.values()];
+    if (cookie("ds_user_id") !== command.viewer) return {error: "account"};
+    return {status: 200, json: true, data: {source: "document", user}, retry_after: ""};
+  }
+  const url = new URL("/api/v1/" + command.path, location.origin);
   const params = new URLSearchParams(command.params);
   const headers = {"Accept": "application/json", "X-IG-App-ID": "936619743392459",
                    "X-Requested-With": "XMLHttpRequest"};
@@ -167,6 +246,7 @@ async function pump(c) {
         const outcome = result.redirect ? "redirect (status hidden)" :
           result.error ? "request failed" :
           request.path === "document/identity" ? "account identified locally" :
+          request.path === "document/profile" ? (result.data?.user ? "profile identified locally" : "no matching profile metadata") :
           "HTTP " + result.status + (result.json ? " (JSON)" : " (non-JSON)");
         status("Connected. Last Instagram request: " + operation + " — " + outcome);
         if (result.error) throw new Error("Instagram request failed");
@@ -205,7 +285,7 @@ $("form").addEventListener("submit", async event => {
   $("code").value = "";
   const c = {base: "http://127.0.0.1:" + Number(match[1]), token: match[2], tab};
   try {
-    const paired = await local(c, "/pair", {protocol: 2});
+    const paired = await local(c, "/pair", {protocol: 3});
     c.token = paired.token;
     if (typeof c.token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(c.token)) throw new Error();
     connection = c;

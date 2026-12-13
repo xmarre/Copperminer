@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.14 — 2026-12-13
+
+### Fixed
+
+- Read matching profile metadata from the selected Instagram document in Existing Chrome session mode. Require evidence of access for private profiles and preserve available profile picture variants.
+- Remove the obsolete search fallback from the browser transport. Report the profile API failure directly when document metadata is unavailable.
+
+### Validation and limitations
+
+- Open the exact target profile in regular Chrome before pairing. Reload the unpacked Copperminer extension after updating; browser protocol 3 is required.
+- Chromium integration tests cover discovery, profile revalidation, an image download with controlled responses, and private-profile permission checks. Live profile, feed, story and highlight availability remains unverified. Instagram access restrictions and rate limits still apply.
+
 ## 0.4.13 — 2026-12-13
 
 ### Fixed
