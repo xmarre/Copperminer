@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
 import requests
+import instagram_bridge
 from bs4 import BeautifulSoup
 
 from request_pacing import (
@@ -236,7 +237,7 @@ def cookies(source, log=None, stop=None):
         raise
     except Exception:
         raise Intervention(
-            "Cannot import one Instagram account. Try a Netscape cookie file."
+            "Cannot import one Instagram account. Use Existing Chrome session or a Netscape cookie file."
         ) from None
     if (
         not all(values.get(k) for k in ("sessionid", "csrftoken", "ds_user_id"))
@@ -304,7 +305,15 @@ def classify(response, data=None, media=False):
 
 class Client:
     def __init__(self, source, log, stop, polite=False):
-        values = cookies(source, log, stop)
+        self.bridge = None
+        if source == instagram_bridge.SOURCE:
+            try:
+                self.bridge = instagram_bridge.connect(log, stop)
+            except instagram_bridge.BridgeError as exc:
+                raise Intervention(str(exc)) from None
+            values = {}
+        else:
+            values = cookies(source, log, stop)
         self.log, self.stop, self.polite = log, stop, polite
         self.web, self.files = PacedSession(), PacedSession()
         for session in (self.web, self.files):
@@ -324,6 +333,14 @@ class Client:
             session.close()
 
     def validate(self):
+        if self.bridge is not None:
+            data = self.api("accounts/current_user/", edit="true")
+            if not isinstance(data.get("user"), dict):
+                raise Intervention("Sign in to Instagram in the selected regular Chrome tab.")
+            self.viewer = pk(data["user"])
+            self.scope = hashlib.sha256(self.viewer.encode()).hexdigest()[:20]
+            self.log("Instagram account verified through regular Chrome.")
+            return
         if self.viewer:
             try:
                 data = self.api("accounts/current_user/", edit="true")
@@ -353,6 +370,8 @@ class Client:
     ):
         if not (cdn(url) if media else url.startswith(WEB)):
             raise Error("Untrusted Instagram destination.")
+        if self.bridge is not None and not media:
+            raise Error("Browser connection only supports Instagram metadata API operations.")
         session = self.files if media else self.web
         for attempt in range(3):
             check(self.stop)
@@ -386,7 +405,40 @@ class Client:
                 r.close()
             self.log(f"Transient Instagram connection error. Retry {attempt + 1}/2.")
 
+    def browser_api(self, path, post, params):
+        if not instagram_bridge.allowed(path, post):
+            raise Error("This operation is not supported by the browser connection.")
+        url = WEB + ("web/search/topsearch/" if path == "web/search/topsearch/" else "api/v1/" + path)
+        for attempt in range(3):
+            PACER.wait(url, stop_event=self.stop, polite=self.polite)
+            try:
+                status, retry, data, is_json = self.bridge.request(
+                    path, post, params, self.stop, self.viewer
+                )
+            except instagram_bridge.BridgeError as exc:
+                raise Intervention(str(exc)) from None
+            response = requests.Response()
+            response.status_code = status
+            if retry:
+                response.headers["Retry-After"] = retry
+            PACER.record_response(url, status, response.headers)
+            if status in (500, 502, 503, 504) and attempt < 2:
+                self.log(f"Transient Instagram connection error. Retry {attempt + 1}/2.")
+                continue
+            if not is_json:
+                classify(response)
+                raise Intervention(
+                    "Instagram returned a web page. Check sign-in in the selected Chrome tab."
+                )
+            if not isinstance(data, dict):
+                classify(response)
+                raise Error("Invalid Instagram response.")
+            classify(response, data)
+            return data
+
     def api(self, path, post=False, **params):
+        if self.bridge is not None:
+            return self.browser_api(path, post, params)
         headers = dict(APP)
         csrf = self.web.cookies.get_dict().get("csrftoken")
         if csrf:
@@ -415,6 +467,8 @@ class Client:
             return data
 
     def share(self, url):
+        if self.bridge is not None:
+            raise Error("Open the share link in regular Chrome and paste the resulting Instagram URL.")
         url = WEB + urlsplit(normalize(url)).path.lstrip("/")
         for _ in range(4):
             with self.request(url, headers=NAV, redirect=True) as r:

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.12 — 2026-12-13
+
+### Added
+
+- Connect a signed-in Instagram tab in regular Chrome through the included local extension. Metadata requests run in the selected tab without exporting session cookies, decrypting browser databases or launching a separate sign-in browser.
+- Pair the extension with Copperminer using a temporary local connection code. Reuse the connection between discovery and download while both browser tabs remain open.
+
+### Improved
+
+- Recommend Existing Chrome session when browser cookie import fails. Provide extension installation instructions through Browser setup.
+- Retain request pacing, account validation, cancellation and intervention handling for the browser transport.
+
+### Validation and limitations
+
+- Linux and Windows regression tests include the actual extension running in Chromium against controlled Instagram responses. Live authenticated Instagram behavior remains unverified.
+- Install the unpacked extension from the included browser_extension folder. Keep the selected Instagram tab and connection page open. Resolve share links in the browser before pasting their destination URL. Instagram access restrictions and rate limits still apply.
+
 ## 0.4.11 — 2026-12-13
 
 ### Added
