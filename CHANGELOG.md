@@ -1,14 +1,24 @@
 # Changelog
 
-## Unreleased
+## 0.4.11 — 2026-12-13
 
 ### Added
 
-- Archive accessible Instagram profiles, posts, carousels, Reels, stories, highlights, tagged media and profile pictures from the gallery tree.
-- Choose public access, dedicated browser sign-in, browser cookie import or a Netscape cookie file. Session checks stop downloads when Instagram requires user action.
-- Reuse indexed media across collections, prioritize active stories, refresh expired media links and optionally save JSON sidecars.
-- Preserve image bytes and use FFmpeg stream copy for separate video and audio tracks. Windows setup includes an FFmpeg fallback.
-- Inspect video quality with ffprobe or PyAV. Retain incomparable representations and complete audio variants without overwriting higher-quality archived media.
+- Archive accessible Instagram profiles, individual posts, mixed-media carousels, Reels, active stories, highlights, tagged posts and profile pictures through the gallery tree.
+- Use public access for exposed posts and profile pictures, or sign in through a dedicated Chrome or Edge profile, browser cookie import or a Netscape cookie file. Authenticated discovery exposes the additional collections.
+- Prioritize active stories, refresh expired media links and reuse indexed media across collections. Optional JSON sidecars retain selected post metadata.
+- Preserve image bytes, embedded color profiles and HDR gain maps. Combine separate video and audio tracks by FFmpeg stream copy. Inspect downloaded video with ffprobe or PyAV and preserve useful alternative representations without overwriting higher-quality files.
+
+### Improved
+
+- Refresh profile identity and pagination state before downloads. Quick Scan can reuse an existing post-history boundary and intact video fallbacks; full scans retry historical content and preferred representations.
+- Apply minimum image dimensions to reused media, preserve available audio and stop on authentication challenges or rate limits until rediscovery.
+- Install updated dependencies through the in-app Git updater before restarting. Windows setup includes an FFmpeg fallback.
+
+### Validation and limitations
+
+- Public post, carousel and Reel downloads were exercised live. Linux and Windows regression coverage includes session handling, archive reuse, HDR gain-map preservation and HDR video stream copying.
+- Complete live profile pagination, authenticated downloads, live stories and highlights, and Instagram HDR acquisition remain unverified. Availability depends on Instagram and account permissions. Quick Scan can miss historical changes; use a full scan for backfills. Protected or segmented-only DASH is unsupported.
 
 ## 0.4.10 — 2026-12-01
 
