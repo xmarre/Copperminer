@@ -731,6 +731,123 @@ class Storage(unittest.TestCase):
             next(self.root.rglob("Tagged/*.jpg")).read_bytes(), buf.getvalue()
         )
 
+    def test_eligible_image_precedes_undersized_hdr(self):
+        tree = archive.discover(ROOT, self.log.append)
+        item = photo(1)
+        hdr = dict(url=CDN + "hdr", width=32, height=24, is_hdr=True)
+        sdr = dict(url=CDN + "sdr", width=128, height=96)
+        item["image_versions2"]["candidates"] = [hdr]
+        self.c.pages = Mock(return_value=[[item]])
+        buf = io.BytesIO()
+        Image.new("RGB", (32, 24)).save(
+            buf, format="MPO", xmp=b'<rdf:Description hdrgm:Version="1.0"/>',
+            save_all=True, append_images=[Image.new("RGB", (16, 12))],
+        )
+        hdr_bytes = buf.getvalue()
+        buf = io.BytesIO()
+        Image.new("RGB", (128, 96)).save(buf, format="JPEG")
+        sdr_bytes = buf.getvalue()
+        self.c.request.side_effect = lambda url, **kw: stream(
+            hdr_bytes if url.endswith("hdr") else sdr_bytes
+        )
+
+        def run(category, minimum):
+            archive.download(ROOT, [a for a in select(tree) if a[0] == category],
+                             self.root, self.log.append, tree["_instagram"],
+                             minimum=minimum)
+
+        run("Posts", (0, 0))
+        original = next(self.root.rglob("Posts/*.jpg"))
+        self.assertTrue(media.characteristics(original)["hdr"])
+        item["image_versions2"]["candidates"] = [sdr]
+        # An eligible lower-rank image can be added without overwriting HDR.
+        run("Posts", (64, 64))
+        self.assertEqual(original.read_bytes(), hdr_bytes)
+        self.assertEqual({p.read_bytes() for p in self.root.rglob("Posts/*.jpg")},
+                         {hdr_bytes, sdr_bytes})
+        item["image_versions2"]["candidates"] = [hdr]
+        run("Tagged", (64, 64))
+        self.assertEqual(self.c.request.call_count, 2)
+        self.assertEqual(next(self.root.rglob("Tagged/*.jpg")).read_bytes(), sdr_bytes)
+
+    @unittest.skipUnless(media.ffmpeg(), "requires FFmpeg")
+    def test_exact_source_does_not_displace_audio(self):
+        root = self.root / "archive"
+        with closing(archive.database(root)) as db:
+            instance = archive.Archive(self.c, db, root, {}, (0, 0), False, True)
+            item = dict(photo(1), media_type=2, video_versions=[dict(url=CDN + "silent")])
+            row, _ = media.choose(item)
+            facts = dict(video=True, width=64, height=48, fps=30, hdr=False,
+                         codec="mpeg4", bitrate=1000000,
+                         inspection_environment=media.inspection_environment())
+            for audio in (False, True):
+                target = root / ("complete.mp4" if audio else "silent.mp4")
+                args = [media.ffmpeg(), "-v", "error", "-f", "lavfi", "-i",
+                        "color=size=64x48:rate=30:duration=1"]
+                if audio:
+                    args += ["-f", "lavfi", "-i", "sine=duration=1", "-c:a", "aac"]
+                subprocess.run(args + ["-c:v", "mpeg4", str(target)], check=True)
+                info = dict(facts, audio=audio, source=(
+                    media.signature(row) if not audio else "other-source"
+                ))
+                db.execute("insert into files values(?,?,?)",
+                           ("media:1", target.name, target.stat().st_size))
+                db.execute("insert into verified values(?,?)",
+                           (target.name, json.dumps(info)))
+            folder = root / "Tagged"
+            folder.mkdir()
+            instance.store(folder, "Tagged", "", "", item, item, 1)
+            saved = next(folder.glob("*.mp4"))
+            self.assertIn(b"soun", media.tracks(saved))
+            self.assertEqual(saved.read_bytes(), (root / "complete.mp4").read_bytes())
+            self.c.request.assert_not_called()
+
+    @unittest.skipUnless(media.ffmpeg(), "requires FFmpeg")
+    def test_fallback_selection_cache_and_retry(self):
+        target = self.root / "source.mp4"
+        subprocess.run(
+            [media.ffmpeg(), "-v", "error", "-f", "lavfi", "-i",
+             "color=size=64x48:rate=30:duration=1", "-c:v", "mpeg4", str(target)],
+            check=True,
+        )
+        video = target.read_bytes()
+        preferred = dict(url=CDN + "preferred?token=first", width=128, height=96)
+        fallback = dict(url=CDN + "fallback", width=64, height=48)
+        item = dict(photo(1), media_type=2, video_versions=[preferred, fallback])
+        self.c.pages = Mock(return_value=[[item]])
+        tree = archive.discover(ROOT, self.log.append)
+        self.c.request.side_effect = lambda url, **kw: stream(
+            b"invalid" if "preferred" in url else video
+        )
+        def run(quick=True):
+            archive.download(ROOT, [a for a in select(tree) if a[0] == "Reels"],
+                             self.root, self.log.append, tree["_instagram"], quick=quick)
+        run()
+        saved = next(self.root.rglob("Reels/*.mp4"))
+        self.assertEqual(saved.read_bytes(), video)
+        self.assertEqual(self.c.request.call_count, 2)
+        with closing(sqlite3.connect(self.root / "Instagram" / ".instagram.sqlite3")) as db:
+            facts = json.loads(db.execute("select facts from verified").fetchone()[0])
+        row, _ = media.choose(item)
+        self.assertEqual(facts["fallback_selection"], row["selection"])
+        self.assertNotEqual(facts["source"], media.signature(row))
+        preferred["url"] = CDN + "preferred?token=rotated"
+        run()
+        self.assertEqual(self.c.request.call_count, 2)
+        # A change in the effective candidate set, even with the same first
+        # choice, must invalidate the previous fallback attempt.
+        item["video_versions"].append(dict(url=CDN + "extra", width=32, height=24))
+        run()
+        self.assertEqual(self.c.request.call_count, 4)
+        run()
+        self.assertEqual(self.c.request.call_count, 4)
+        run(False)
+        self.assertEqual(self.c.request.call_count, 6)
+        saved.unlink()
+        run()
+        self.assertEqual(self.c.request.call_count, 8)
+        self.assertEqual(saved.read_bytes(), video)
+
     def test_stories_first_overlap_and_renames(self):
         tree = archive.discover(ROOT, self.log.append)
         self.c.stories = Mock(return_value=[photo(1)])
