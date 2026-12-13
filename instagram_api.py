@@ -9,6 +9,7 @@ from urllib.parse import urljoin, urlsplit
 
 import requests
 from bs4 import BeautifulSoup
+
 from request_pacing import (
     HostRequestPacer,
     PacedSession,

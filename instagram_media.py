@@ -2,17 +2,18 @@
 
 import os
 import shutil
+import struct
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from xml.etree.ElementTree import ParseError
 
 import requests
-from defusedxml.ElementTree import fromstring
 from defusedxml.common import DefusedXmlException
+from defusedxml.ElementTree import fromstring
 from PIL import Image
-import struct
-from instagram_api import Error, cdn, check, PacingCancelled
+
+from instagram_api import Error, PacingCancelled, cdn, check
 
 
 def score(row):
@@ -96,7 +97,7 @@ def choose(item):
                     width=item.get("original_width"),
                     height=item.get("original_height"),
                 )
-            return (*score(v)[:3], not v.get("dash"), *score(v)[3:])
+            return (*score(v)[:4], not v.get("dash"), score(v)[4])
 
         best = max(usable, key=quality)
         return best, audio if best.get("dash") else None

@@ -3,6 +3,8 @@ import threading
 import asyncio
 import requests
 import imdb_gallery
+import instagram_api
+import instagram_archive
 import archived_moe
 import fourchan_links
 import avpgalaxy
@@ -341,6 +343,8 @@ def select_universal_rules(url: str):
 def select_adapter_for_url(url: str) -> str:
     """Return the adapter key for a supported gallery URL."""
     url = url.strip()
+    if instagram_api.matches(url):
+        return "instagram"
     if imdb_gallery.is_imdb_url(url):
         return "imdb"
     if is_yandex_query_url(url):
@@ -3018,8 +3022,12 @@ def discover_or_load_gallery_tree(
     stop_flag=None,
     archive_data=None,
     avp_browser=False,
+    ig_source="",
+    ig_polite=False,
 ):
     """Discover galleries using cached pages when possible."""
+    if instagram_api.matches(root_url):
+        return instagram_archive.discover(root_url, log, stop_flag, ig_source, ig_polite)
     pages, cached_tree = load_page_cache(root_url)
     retained_pages = pages
     if force_refresh:
@@ -4315,8 +4323,14 @@ def _rip_avpgalaxy_browser(selected_albums, output_root, log, stop_flag, min_wid
         f"{skipped} undersized, {errors} errors; {total_bytes / (1024 * 1024):.1f} MiB.")
 
 
-def rip_galleries(selected_albums, output_root, log, root_url, quick_scan=True, mimic_human=False, stop_flag=None, workers=None, archive_data=None, min_width=0, min_height=0, avp_browser=False):
+def rip_galleries(selected_albums, output_root, log, root_url, quick_scan=True, mimic_human=False, stop_flag=None, workers=None, archive_data=None, min_width=0, min_height=0, avp_browser=False,
+                  ig_plan=None, ig_source="", ig_sidecars=False):
     """Run one download job under its selected request-pacing policy."""
+    if instagram_api.matches(root_url) or any(row[1].startswith("ig:") for row in selected_albums):
+        return instagram_archive.download(
+            root_url, selected_albums, output_root, log, ig_plan, ig_source,
+            ig_sidecars, quick_scan, (min_width, min_height), stop_flag, mimic_human,
+        )
     if avp_browser and select_adapter_for_url(root_url) == "avpgalaxy":
         try:
             return _rip_avpgalaxy_browser(
@@ -4623,7 +4637,34 @@ class GalleryRipperApp(tb.Window):
         ttk.Button(urlf, text="Yandex HTML", command=self.import_yandex_html).pack(side="left", padx=(5, 0))
         ttk.Button(urlf, text="History", command=self.show_history).pack(side="left", padx=(5, 0))
 
+        ig = ttk.Frame(control_frame)
+        self.ig_mode = tk.StringVar(value="Public")
+        self.ig_file = ""
+        self.ig_sidecars = tk.BooleanVar(value=False)
+        ttk.Label(ig, text="Instagram session").pack(side="left")
+        mode = ttk.Combobox(ig, textvariable=self.ig_mode, width=14, state="readonly",
+                            values=("Public", "Firefox", "Chrome", "Edge", "Cookie file"))
+        mode.pack(side="left", padx=5)
+
+        def choose_cookies():
+            path = filedialog.askopenfilename(title="Instagram Netscape cookie file")
+            if path:
+                self.ig_file = path
+                self.ig_mode.set("Cookie file")
+                self.log("Cookie file selected. Discover to validate the Instagram account.")
+
+        ttk.Button(ig, text="Choose cookie file", command=choose_cookies).pack(side="left")
+        ttk.Checkbutton(ig, text="JSON sidecars", variable=self.ig_sidecars).pack(side="left", padx=8)
+
         avpf = ttk.Frame(control_frame)
+
+        def show_instagram(*_):
+            if instagram_api.matches(self.url_var.get()):
+                ig.pack(fill="x", before=avpf, pady=(5, 0))
+            else:
+                ig.pack_forget()
+
+        self.url_var.trace_add("write", show_instagram)
         avpf.pack(fill="x", pady=(5, 0))
         ttk.Label(avpf, text="AvPGalaxy:").pack(side="left")
         self.avp_browser_var = tk.BooleanVar(value=True)
@@ -5537,6 +5578,16 @@ class GalleryRipperApp(tb.Window):
         importlib.invalidate_caches()
         self.thread_safe_log("Browser support installed.")
 
+    def instagram_source(self, url):
+        if not instagram_api.matches(url) or self.ig_mode.get() == "Public":
+            return ""
+        if self.ig_mode.get() == "Cookie file":
+            if not self.ig_file:
+                messagebox.showwarning("Instagram", "Choose a Netscape cookie file first.")
+                return None
+            return self.ig_file
+        return self.ig_mode.get().lower()
+
     def discover_albums(self):
         url = self.url_var.get().strip()
         if not url:
@@ -5549,7 +5600,15 @@ class GalleryRipperApp(tb.Window):
         if browser_options is None:
             return
         avp_browser, install_browser = browser_options
-        self.thread_safe_log(f"Discovering albums from: {url}")
+        ig_source = self.instagram_source(url)
+        if ig_source is None:
+            return
+        self.thread_safe_log("Discovering Instagram collections..." if instagram_api.matches(url)
+                             else f"Discovering albums from: {url}")
+        self.albums_tree_data = None
+        self.selected_album_urls.clear()
+        self.item_to_album.clear()
+        self._all_albums = None
         self.tree.delete(*self.tree.get_children())
         quick = self.quick_scan_var.get()
         archive_data = self._archive_data_for_url(url)
@@ -5558,13 +5617,13 @@ class GalleryRipperApp(tb.Window):
         polite = bool(self.mimic_var.get())
         self.discovery_thread = threading.Thread(
             target=self.do_discover,
-            args=(url, quick, reuse_browser_cookies, polite, archive_data, avp_browser, install_browser),
+            args=(url, quick, reuse_browser_cookies, polite, archive_data, avp_browser, install_browser, ig_source),
             daemon=True,
         )
         self.discovery_thread.start()
         self.update_nav_buttons()
 
-    def do_discover(self, url, quick, reuse_browser_cookies=False, polite=False, archive_data=None, avp_browser=False, install_browser=False):
+    def do_discover(self, url, quick, reuse_browser_cookies=False, polite=False, archive_data=None, avp_browser=False, install_browser=False, ig_source=""):
         try:
             self._install_avp_browser(install_browser)
             with session.polite_mode(polite):
@@ -5577,6 +5636,7 @@ class GalleryRipperApp(tb.Window):
                     stop_flag=self.discovery_stop_flag,
                     archive_data=archive_data,
                     avp_browser=avp_browser,
+                    ig_source=ig_source, ig_polite=polite,
                 )
             # Retain the successfully retrieved archive snapshot for download.
             # In particular, a live 4chan 404 that fell back to archived.moe
@@ -5590,7 +5650,10 @@ class GalleryRipperApp(tb.Window):
             if tree_data.get("adapter") == "yandex":
                 self.yandex_results = tree_data.get("yandex_results", [])
                 self.after(0, lambda results=self.yandex_results: self.show_yandex_preview(results))
-            if tree_data.get("incomplete"):
+            if tree_data.get("adapter") == "instagram":
+                status = "Highlight list incomplete." if tree_data.get("incomplete") else "Collections ready."
+                self.thread_safe_log(status + " Select albums to scan and download their media.")
+            elif tree_data.get("incomplete"):
                 self.after(0, lambda: self.log(
                     "Discovery INCOMPLETE: unavailable categories are retained. "
                     "Retry discovery when site access returns; existing results are saved."
@@ -5846,12 +5909,19 @@ class GalleryRipperApp(tb.Window):
         if browser_options is None:
             return
         avp_browser, install_browser = browser_options
+        ig_source = self.instagram_source(root_url)
+        if ig_source is None:
+            return
+        ig_plan = (self.albums_tree_data or {}).get("_instagram")
+        if ig_plan or instagram_api.matches(root_url):
+            workers = 1
         self.log(f"Starting download of {len(selected)} albums with {1 if avp_browser else workers} workers...")
         self.download_thread = threading.Thread(
             target=self.download_worker,
             args=(selected, output_dir, root_url, workers, polite, quick_scan, archive_data),
             kwargs={"min_width": min_width, "min_height": min_height,
-                    "avp_browser": avp_browser, "install_browser": install_browser},
+                    "avp_browser": avp_browser, "install_browser": install_browser,
+                    "ig_plan": ig_plan, "ig_source": ig_source, "ig_sidecars": self.ig_sidecars.get()},
             daemon=True,
         )
         self.download_thread.start()
@@ -5863,13 +5933,14 @@ class GalleryRipperApp(tb.Window):
 
     def download_worker(self, selected, output_dir, root_url, workers, polite,
                         quick_scan, archive_data=None, min_width=0, min_height=0,
-                        avp_browser=False, install_browser=False):
+                        avp_browser=False, install_browser=False,
+                        ig_plan=None, ig_source="", ig_sidecars=False):
         try:
             self._install_avp_browser(install_browser)
             rip_galleries(
                 selected,
                 output_dir,
-                self.log,
+                self.thread_safe_log if ig_plan else self.log,
                 root_url,
                 quick_scan=quick_scan,
                 mimic_human=polite,
@@ -5879,10 +5950,14 @@ class GalleryRipperApp(tb.Window):
                 min_width=min_width,
                 min_height=min_height,
                 avp_browser=avp_browser,
+                ig_plan=ig_plan, ig_source=ig_source, ig_sidecars=ig_sidecars,
             )
-            self.log("All downloads finished or stopped!")
+            if not ig_plan:
+                self.log("All downloads finished or stopped!")
+        except PacingCancelled:
+            self.thread_safe_log("Download stopped.")
         except Exception as e:
-            self.log(f"Download error: {e}")
+            self.thread_safe_log(f"Download error: {e}")
         finally:
             self.stop_flag.clear()
 

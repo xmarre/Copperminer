@@ -1,0 +1,483 @@
+"""Lazy album discovery and per-output Instagram archive index."""
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import threading
+from contextlib import closing, contextmanager
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from instagram_api import (
+    WEB,
+    Client,
+    Error,
+    Expired,
+    Intervention,
+    PacingCancelled,
+    check,
+    parse,
+    pk,
+    sequence,
+)
+from instagram_media import transfer
+
+LOCK = threading.Lock()
+PRIORITY = [
+    "Stories",
+    "Highlights",
+    "Profile Pictures",
+    "Posts",
+    "Reels",
+    "Tagged",
+    "Direct",
+]
+
+
+def digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()[:24]
+
+
+@contextmanager
+def job(source, log, stop, polite):
+    while not LOCK.acquire(timeout=0.2):
+        check(stop)
+    try:
+        check(stop)
+        client = Client(source, log, stop, polite)
+        try:
+            client.validate()
+            yield client
+        finally:
+            client.close()
+    except (Error, PacingCancelled):
+        raise
+    except (OSError, sqlite3.Error):
+        raise Error(
+            "Instagram archive I/O failed. Check output path, space and permissions."
+        ) from None
+    except Exception:
+        raise Error(
+            "Unexpected Instagram response or invalid media. The job is incomplete."
+        ) from None
+    finally:
+        LOCK.release()
+
+
+def label(name):
+    return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name)[:36].strip(". ") or "Untitled"
+
+
+def highlight_id(row):
+    return pk({"pk": str(row.get("id") or row.get("pk")).split(":")[-1]})
+
+
+def discover(url, log, stop=None, source="", polite=False):
+    with job(source, log, stop, polite) as c:
+        kind, value, detail = parse(url)
+        if kind == "Share":
+            kind, value, detail = parse(c.share(url))
+        plan = {
+            "kind": kind,
+            "value": value,
+            "detail": detail,
+            "scope": c.scope,
+            "root": digest(url),
+            "albums": {},
+        }
+        tree = dict(
+            name="Instagram",
+            type="category",
+            url="ig:root",
+            adapter="instagram",
+            albums=[],
+            children=[],
+            _instagram=plan,
+        )
+
+        def add(category, key="", name="", node=None):
+            handle = "ig:" + category + ":" + key
+            plan["albums"][handle] = (category, key, name)
+            (node or tree)["albums"].append(dict(name=name or category, url=handle))
+
+        if kind == "Direct":
+            add("Direct")
+        elif kind == "Post":
+            item = c.post(value)
+            plan["item"] = item
+            add("Reels" if item.get("product_type") == "clips" else "Posts", pk(item))
+        elif kind == "Highlights":
+            add("Highlights", value, "Highlight " + value)
+        else:
+            user = c.profile(value)
+            uid = pk(user)
+            plan["user"] = user
+            tree["name"] = "@" + user["username"]
+            if (
+                user.get("is_private")
+                and uid != c.viewer
+                and not (
+                    user.get("followed_by_viewer")
+                    or (user.get("friendship_status") or {}).get("following")
+                )
+            ):
+                if not c.viewer:
+                    raise Intervention(
+                        "Private profile. Sign in with an authorized account."
+                    )
+                if (
+                    user.get("followed_by_viewer") is False
+                    or (user.get("friendship_status") or {}).get("following") is False
+                ):
+                    raise Error("Private profile. This account does not follow it.")
+            if kind == "Stories":
+                add("Stories", detail)
+            elif detail:
+                add(detail.title())
+            else:
+                for category in (
+                    "Stories",
+                    "Posts",
+                    "Reels",
+                    "Tagged",
+                    "Profile Pictures",
+                ):
+                    add(category)
+                group = dict(
+                    name="Highlights", type="category", url="ig:highlights", albums=[]
+                )
+                try:
+                    if c.viewer:
+                        data = c.api(f"highlights/{uid}/highlights_tray/")
+                        rows = sequence(data, "tray")
+                        if data.get("more_available"):
+                            raise Error("Partial Instagram highlight list.")
+                    else:
+                        data = user.get("lox_highlights_connection") or {}
+                        rows = [e["node"] for e in sequence(data, "edges")]
+                        if (data.get("page_info") or {}).get("has_next_page"):
+                            raise Error("Partial public highlight list.")
+                    for row in rows:
+                        key = highlight_id(row)
+                        add(
+                            "Highlights",
+                            key,
+                            row.get("title") or "Highlight " + key,
+                            group,
+                        )
+                    if not rows:
+                        log("No highlights listed.")
+                except Intervention:
+                    raise
+                except Error as e:
+                    tree["incomplete"] = True
+                    log(f"Highlights unavailable. {e}")
+                if group["albums"]:
+                    tree["children"].append(group)
+                if not c.viewer:
+                    log(
+                        "Public session. Sign in for stories, highlights, tagged posts and the separate Reels feed."
+                    )
+        return tree
+
+
+def avatar(user):
+    photos = list(user.get("hd_profile_pic_versions") or [])
+    if user.get("hd_profile_pic_url_info"):
+        photos.append(user["hd_profile_pic_url_info"])
+    url = user.get("profile_pic_url_hd") or user.get("profile_pic_url")
+    if url:
+        photos.append({"url": url})
+    if not photos:
+        raise Error("No profile picture available.")
+    key = user.get("profile_pic_id") or urlsplit(photos[0]["url"]).path.split("/")[-1]
+    return {
+        "pk": str(int(digest(str(key)), 16)),
+        "user": user,
+        "image_versions2": {"candidates": photos},
+    }
+
+
+def parts(post):
+    if post.get("media_type") == 8 or post.get("carousel_media"):
+        items = sequence(post, "carousel_media")
+        if (
+            not items
+            or len(items) != int(post.get("carousel_media_count") or len(items))
+            or len({pk(i) for i in items}) != len(items)
+        ):
+            raise Error("Incomplete Instagram carousel.")
+        return items
+    return [post]
+
+
+def database(root):
+    root.mkdir(exist_ok=True, parents=True)
+    db = sqlite3.connect(root / ".instagram.sqlite3")
+    version = db.execute("pragma user_version").fetchone()[0]
+    if version not in (0, 1):
+        db.close()
+        raise Error("Unsupported Instagram index version. Update Copperminer.")
+    db.executescript("""
+      CREATE TABLE IF NOT EXISTS folders(id TEXT PRIMARY KEY, name TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS files(id TEXT, path TEXT PRIMARY KEY, size INTEGER);
+      CREATE INDEX IF NOT EXISTS by_media ON files(id);
+      CREATE TABLE IF NOT EXISTS scans(id TEXT PRIMARY KEY, head TEXT);
+      PRAGMA user_version=1;
+    """)
+    return db
+
+
+class Archive:
+    def __init__(self, client, db, root, plan, minimum, sidecars, quick):
+        self.c, self.db, self.root, self.plan = client, db, root, plan
+        self.minimum, self.sidecars, self.quick = minimum, sidecars, quick
+        self.saved = self.reused = self.skipped = 0
+
+    def folder(self, user, category, key, name):
+        def stable(identity, suggested):
+            self.db.execute(
+                "insert or ignore into folders values(?,?)", (identity, suggested)
+            )
+            return self.db.execute(
+                "select name from folders where id=?", (identity,)
+            ).fetchone()[0]
+
+        path = self.root
+        if user:
+            uid = pk(user)
+            path /= stable(
+                "u" + uid, label(user.get("username") or "Account") + "_" + uid
+            )
+        path /= category
+        if category == "Highlights":
+            path /= stable("h" + key, label(name) + "_" + key)
+        if not path.resolve().is_relative_to(self.root):
+            raise Error("Unsafe Instagram folder.")
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def existing(self, identity):
+        for path, size in self.db.execute(
+            "select path,size from files where id=?", (identity,)
+        ):
+            file = self.root / path
+            if (
+                file.resolve().is_relative_to(self.root)
+                and file.is_file()
+                and file.stat().st_size == size
+            ):
+                return file
+        return None
+
+    def store(self, folder, category, key, name, post, item, index):
+        pid, mid = pk(post), pk(item)
+        identity = (
+            "avatar:"
+            if category == "Profile Pictures"
+            else "direct:"
+            if category == "Direct"
+            else "media:"
+        ) + mid
+        base = folder / f"{pid}_{index:02}_{mid}"
+        if os.name == "nt" and len(str(base)) > 245:
+            raise Error("Select a shorter Instagram output path.")
+        existing = self.existing(identity)
+        if existing:
+            dest = base.with_suffix(existing.suffix)
+            if dest != existing and (
+                not dest.exists() or dest.stat().st_size != existing.stat().st_size
+            ):
+                try:
+                    os.link(existing, dest)
+                except OSError:
+                    tmp = base.with_suffix(".copy")
+                    try:
+                        shutil.copyfile(existing, tmp)
+                        check(self.c.stop)
+                        os.replace(tmp, dest)
+                    finally:
+                        tmp.unlink(missing_ok=True)
+            self.reused += 1
+        else:
+            try:
+                dest = transfer(self.c, item, base, self.minimum)
+            except Expired:
+                self.c.log("Refreshing expired media URL.")
+                if category in ("Stories", "Highlights"):
+                    reel = (
+                        "highlight:" + key
+                        if category == "Highlights"
+                        else pk(self.plan["user"])
+                    )
+                    fresh = self.c.stories(reel, pid)[0]
+                elif category == "Profile Pictures":
+                    fresh = self.picture()
+                elif post.get("code"):
+                    fresh = self.c.post(post["code"])
+                else:
+                    raise
+                replacement = next((x for x in parts(fresh) if pk(x) == mid), None)
+                if not replacement or pk(fresh) != pid:
+                    raise Error("Media changed during URL refresh.")
+                dest = transfer(self.c, replacement, base, self.minimum)
+            if not dest:
+                self.skipped += 1
+                return
+            self.saved += 1
+        self.db.execute(
+            "insert or replace into files values(?,?,?)",
+            (identity, str(dest.relative_to(self.root)), dest.stat().st_size),
+        )
+        self.db.commit()
+        if self.sidecars:
+            code = post.get("code")
+            info = dict(
+                media_id=mid,
+                post_id=pid,
+                position=index,
+                taken_at=post.get("taken_at"),
+                author=(post.get("user") or {}).get("username"),
+                caption=(post.get("caption") or {}).get("text"),
+                description=item.get("accessibility_caption"),
+                shortcode=code,
+                url=WEB + "p/" + code + "/"
+                if code and category in ("Posts", "Reels", "Tagged")
+                else None,
+                highlight=name if category == "Highlights" else None,
+                width=item.get("original_width"),
+                height=item.get("original_height"),
+            )
+            tmp = base.with_suffix(".json.tmp")
+            try:
+                tmp.write_text(
+                    json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+                os.replace(tmp, base.with_suffix(".json"))
+            finally:
+                tmp.unlink(missing_ok=True)
+
+    def picture(self):
+        user = self.plan["user"]
+        if self.c.viewer:
+            full = self.c.api(f"users/{pk(user)}/info/")["user"]
+            if pk(full) != pk(user):
+                raise Error("Profile changed.")
+            return avatar(full)
+        return avatar(self.c.profile(user["username"]))
+
+    def batches(self, category, key):
+        p = self.plan
+        if category == "Direct":
+            url = p["value"]
+            yield [dict(pk=str(int(digest(urlsplit(url).path), 16)), direct=url)]
+        elif p["kind"] == "Post":
+            yield [p["item"]]
+        elif category == "Profile Pictures":
+            yield [self.picture()]
+        elif category == "Stories":
+            yield self.c.stories(pk(p["user"]), key)
+        elif category == "Highlights":
+            yield self.c.stories("highlight:" + key)
+        else:
+            yield from self.c.pages(p["user"], category)
+
+    def collection(self, category, key, name):
+        c, p = self.c, self.plan
+        user = p.get("user")
+        c.log("Instagram · " + (name or category))
+        sync = category == "Posts" and p["kind"] == "Profile"
+        prior = []
+        if sync:
+            scan = f"{c.scope}:{pk(user)}:{self.minimum}:{self.sidecars}"
+            row = self.db.execute(
+                "select head from scans where id=?", (scan,)
+            ).fetchone()
+            if self.quick and row:
+                prior = json.loads(row[0])
+            self.db.execute("delete from scans where id=?", (scan,))
+            self.db.commit()
+        head, window, seen = [], [], set()
+        for batch in self.batches(category, key):
+            for post in batch:
+                check(c.stop)
+                pid = pk(post)
+                if pid in seen:
+                    continue
+                seen.add(pid)
+                if sync and not c.viewer:
+                    if not post.get("code"):
+                        raise Error("Missing public post code.")
+                    post = c.post(post["code"])
+                    if pk(post) != pid:
+                        raise Error("Public post changed.")
+                owner = user or post.get("user")
+                folder = self.folder(owner, category, key, name)
+                for i, item in enumerate(parts(post), 1):
+                    check(c.stop)
+                    self.store(folder, category, key, name, post, item, i)
+                if sync and not (post.get("pinned_for_users") or post.get("is_pinned")):
+                    if len(head) < 12:
+                        head.append(pid)
+                    window = (window + [pid])[-12:]
+                    if prior and window == prior and len(prior) == 12:
+                        c.log(
+                            "Reached the previous 12-post boundary. Older posts were not rescanned."
+                        )
+                        break
+            c.log(
+                f"{category} · {len(seen)} entries · {self.saved} saved, {self.reused} reused, {self.skipped} filtered"
+            )
+            if prior and window == prior and len(prior) == 12:
+                break
+        if not seen:
+            c.log("Empty collection.")
+        if sync and len(head) == 12:
+            self.db.execute(
+                "insert or replace into scans values(?,?)", (scan, json.dumps(head))
+            )
+            self.db.commit()
+
+
+def download(
+    url,
+    selected,
+    output,
+    log,
+    plan,
+    source="",
+    sidecars=False,
+    quick=True,
+    minimum=(0, 0),
+    stop=None,
+    polite=False,
+):
+    if not plan or plan["root"] != digest(url):
+        raise Error("Instagram URL changed. Discover again.")
+    with job(source, log, stop, polite) as c:
+        if c.scope != plan["scope"]:
+            raise Error("Instagram account changed. Discover again.")
+        root = (Path(output) / "Instagram").resolve()
+        with closing(database(root)) as db:
+            archive = Archive(c, db, root, plan, minimum, sidecars, quick)
+            jobs = [plan["albums"][handle] for _, handle, _ in selected]
+            failed = 0
+            for args in sorted(jobs, key=lambda a: (PRIORITY.index(a[0]), a[1])):
+                check(stop)
+                try:
+                    archive.collection(*args)
+                except Intervention:
+                    raise
+                except Error as e:
+                    log(f"{args[0]} incomplete. {e}")
+                    failed += 1
+            if failed:
+                raise Error(
+                    f"{failed} Instagram collections incomplete. Completed files retained."
+                )
+            log(
+                f"Instagram finished. {archive.saved} saved, {archive.reused} reused, {archive.skipped} filtered."
+            )
