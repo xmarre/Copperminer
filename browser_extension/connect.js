@@ -24,7 +24,7 @@ async function local(c, path, body) {
     headers: {"Authorization": "Bearer " + c.token, "Content-Type": "application/json"},
     body: JSON.stringify(body),
     credentials: "omit", redirect: "error", cache: "no-store",
-    signal: AbortSignal.timeout(6000),
+    signal: AbortSignal.timeout(path === "/poll" ? 18000 : 6000),
   });
   if (!response.ok) throw new Error("Local connection unavailable");
   return response.json();
@@ -109,7 +109,7 @@ async function pump(c) {
       }
       return;
     }
-    await new Promise(resolve => setTimeout(resolve, 350));
+    // The local poll waits for a command instead of relying on background-tab timers.
   }
 }
 

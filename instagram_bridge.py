@@ -50,6 +50,8 @@ class Bridge:
         self.pending = None
         self.result = None
         self.claimed = False
+        self.polling = False
+        self.last_seen = time.monotonic()
         self.closed = False
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.bridge = self
@@ -74,20 +76,34 @@ class Bridge:
                 self.session = secrets.token_urlsafe(32)
                 self.origin = origin
                 self.pair_token = None
+                self.last_seen = time.monotonic()
                 self.condition.notify_all()
                 return 200, {"token": self.session}
             if (not self.session or origin != self.origin
                     or not hmac.compare_digest(token, self.session)):
                 return 403, {}
+            self.last_seen = time.monotonic()
             if route == "/disconnect":
                 self.session = None
                 self.condition.notify_all()
                 return 200, {}
             if route == "/poll":
-                if self.pending is not None and not self.claimed:
-                    self.claimed = True
-                    return 200, {"request": self.pending}
-                return 200, {"request": None}
+                if self.polling:
+                    return 409, {}
+                self.polling = True
+                try:
+                    deadline = time.monotonic() + 12
+                    while self.session and not self.closed:
+                        if self.pending is not None and not self.claimed:
+                            self.claimed = True
+                            return 200, {"request": self.pending}
+                        left = deadline - time.monotonic()
+                        if left <= 0:
+                            return 200, {"request": None}
+                        self.condition.wait(left)
+                    return 403, {}
+                finally:
+                    self.polling = False
             if route == "/result":
                 if (not self.pending or not self.claimed or self.result is not None
                         or body.get("id") != self.pending["id"]):
@@ -101,6 +117,8 @@ class Bridge:
         with self.condition:
             if self.session:
                 return
+            if not self.pair_token:
+                raise BridgeError("Browser connection ended. Discover again.")
             log("In regular Chrome, open the Copperminer extension and enter this connection code:")
             log(f"{self.port}:{self.pair_token}")
             log("Keep the selected Instagram tab and the extension connection tab open.")
@@ -122,6 +140,7 @@ class Bridge:
                                 viewer=viewer)
             self.result = None
             self.claimed = False
+            self.condition.notify_all()
             deadline = time.monotonic() + REQUEST_TIMEOUT
             try:
                 while self.result is None:
@@ -143,6 +162,7 @@ class Bridge:
                 # The browser may still be completing a claimed request. Do
                 # not let that response or connection be reused for a new job.
                 self.session = None
+                self.condition.notify_all()
                 raise
             finally:
                 self.pending = None
@@ -223,7 +243,8 @@ def connect(log, stop):
     global _bridge
     with _lock:
         check(stop)
-        if _bridge and (not _bridge.session or _bridge.closed):
+        if _bridge and (not _bridge.session or _bridge.closed
+                        or time.monotonic() - _bridge.last_seen > 45):
             _bridge.close()
             _bridge = None
         if _bridge is None:

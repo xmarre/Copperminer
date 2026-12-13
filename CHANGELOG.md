@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Connect an existing signed-in Chrome Instagram tab through the included local extension. Keep browser session cookies in Chrome and route supported read-only metadata requests through the selected document.
+
+### Improved
+
+- Recommend the existing-browser connection when importing a browser cookie database fails.
+
 ## 0.4.11 — 2026-12-13
 
 ### Added
