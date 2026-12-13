@@ -500,9 +500,7 @@ class Storage(unittest.TestCase):
             media.transfer(self.c, item, self.base, (0, 0)).read_bytes(), complete
         )
 
-    @unittest.skipUnless(
-        media.ffmpeg() and shutil.which("ffprobe"), "requires FFmpeg and ffprobe"
-    )
+    @unittest.skipUnless(media.ffmpeg(), "requires FFmpeg")
     def test_pq_video_stream_copy(self):
         encoders = subprocess.check_output([media.ffmpeg(), "-v", "error", "-encoders"])
         if b"libx265" not in encoders:
@@ -552,6 +550,74 @@ class Storage(unittest.TestCase):
         info = media.characteristics(joined)
         self.assertTrue(info["hdr"] and info["audio"])
         self.assertEqual(info["fps"], 30)
+        which = shutil.which
+        with patch.object(media.shutil, "which", side_effect=lambda name: None if name == "ffprobe" else which(name)):
+            info = media.characteristics(joined)
+        self.assertEqual(info["inspector"], "pyav")
+        self.assertTrue(info["hdr"] and info["audio"])
+        self.assertEqual((info["width"], info["height"], info["fps"]), (128, 80, 30))
+
+    @unittest.skipUnless(media.ffmpeg(), "requires FFmpeg")
+    def test_quality_variants_and_reinspection(self):
+        def video(name, size, audio=False):
+            target = self.root / (name + ".mp4")
+            args = [media.ffmpeg(), "-v", "error", "-f", "lavfi",
+                    "-i", f"color=size={size}:rate=30:duration=1"]
+            if audio:
+                args += ["-f", "lavfi", "-i", "sine=duration=1", "-c:a", "aac"]
+            args += ["-c:v", "mpeg4", "-color_trc", "bt709", str(target)]
+            subprocess.run(args, check=True)
+            return target.read_bytes()
+
+        high = video("high", "128x96")
+        low = video("low", "64x48", True)
+        item = dict(photo(1), media_type=2, video_versions=[
+            dict(url=CDN + "high", width=128, height=96)
+        ])
+        self.c.pages = Mock(return_value=[[item]])
+        tree = archive.discover(ROOT, self.log.append)
+
+        def run(category):
+            archive.download(
+                ROOT, [x for x in select(tree) if x[0] == category],
+                self.root, self.log.append, tree["_instagram"], sidecars=True,
+            )
+
+        self.c.request.side_effect = lambda url, **kw: stream(
+            high if url.endswith("high") else low
+        )
+        with patch.object(media, "video_measurements", return_value={}), patch.object(
+            media, "inspection_environment", return_value="none"
+        ), patch.object(archive, "inspection_environment", return_value="none"):
+            run("Posts")
+            item["has_audio"] = True
+            item["video_versions"] = [dict(url=CDN + "low", width=64, height=48)]
+            run("Posts")
+            run("Posts")
+        files = list(self.root.rglob("Posts/*.mp4"))
+        self.assertEqual({f.read_bytes() for f in files}, {high, low})
+        self.assertEqual(len(files), 2)
+        self.assertEqual(self.c.request.call_count, 2)
+        self.assertTrue(all(f.with_suffix(".json").exists() for f in files))
+
+        # Reuse after installing an inspector enriches the old record and
+        # retains the lower-resolution but complete audiovisual version.
+        run("Tagged")
+        self.assertEqual(self.c.request.call_count, 2)
+        self.assertEqual(next(self.root.rglob("Tagged/*.mp4")).read_bytes(), low)
+        with closing(sqlite3.connect(self.root / "Instagram" / ".instagram.sqlite3")) as db:
+            facts = [json.loads(row[0]) for row in db.execute("select facts from verified")]
+        self.assertTrue(all(f.get("width") for f in facts))
+        self.assertEqual({f["width"] for f in facts}, {64, 128})
+
+    def test_measured_quality_comparison(self):
+        old = dict(video=True, audio=False, hdr=False, width=1080, height=1920,
+                   fps=60, codec="vp9", bitrate=5000000)
+        self.assertEqual(media.compare_quality(dict(old, bitrate=2000000), old), -1)
+        self.assertEqual(media.compare_quality(dict(old, bitrate=8000000), old), 1)
+        self.assertIsNone(media.compare_quality(dict(old, hdr=None), old))
+        self.assertIsNone(media.compare_quality(dict(old, codec="hevc"), old))
+        self.assertIsNone(media.compare_quality(dict(old, bitrate=None), old))
 
     def test_reuse_filter_and_actual_quality(self):
         tree = archive.discover(ROOT, self.log.append)

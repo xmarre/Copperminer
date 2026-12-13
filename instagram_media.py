@@ -1,5 +1,6 @@
 """Representation selection and local, lossless Instagram media transfers."""
 
+import importlib.util
 import json
 import os
 import shutil
@@ -380,6 +381,12 @@ def inspect_file(path, video, has_audio, minimum):
     return ext if w >= minimum[0] and h >= minimum[1] else None
 
 
+def inspection_environment():
+    if shutil.which("ffprobe"):
+        return "ffprobe"
+    return "pyav" if importlib.util.find_spec("av") else "none"
+
+
 def video_measurements(path):
     """Use ffprobe when available, otherwise inspect the local MOV with PyAV."""
     binary = shutil.which("ffprobe")
@@ -399,6 +406,7 @@ def video_measurements(path):
             stream = json.loads(result.stdout)["streams"][0]
             transfer = stream.get("color_transfer")
             return dict(
+                inspector="ffprobe",
                 width=stream["width"], height=stream["height"],
                 codec=stream["codec_name"],
                 fps=fps(dict(fps=stream.get("avg_frame_rate"))) or None,
@@ -420,6 +428,7 @@ def video_measurements(path):
             context = stream.codec_context
             transfer = int(context.color_trc)
             return dict(
+                inspector="pyav",
                 width=context.width or None, height=context.height or None,
                 codec=context.name,
                 fps=fps(dict(fps=stream.average_rate)) or None,
@@ -457,6 +466,7 @@ def characteristics(path):
             return info
     kinds = tracks(path)
     info = dict(video=b"vide" in kinds, audio=b"soun" in kinds)
+    info["inspection_environment"] = inspection_environment()
     info.update(video_measurements(path))
     return info
 
@@ -543,6 +553,8 @@ def destination(base, ext, source, info):
     if file_digest(dest) == digest:
         return dest
     variant = base.with_name(base.name + "_variant_" + digest[:16]).with_suffix(ext)
+    if os.name == "nt" and len(str(variant)) > 259:
+        raise Error("Select a shorter Instagram output path for media variants.")
     if variant.exists() and file_digest(variant) != digest:
         raise Error("Instagram variant filename collision. Existing file retained.")
     return variant

@@ -31,6 +31,7 @@ from instagram_media import (
     compare_quality,
     destination,
     incomplete_video,
+    inspection_environment,
     measured_rank,
     needs_upgrade,
     signature,
@@ -334,14 +335,24 @@ class Archive:
             if local_only and not belongs(file, preferred):
                 continue
             info = json.loads(stored) if stored else {}
-            if not stored or incomplete_video(info):
+            refresh = info.get("video") and (
+                not info.get("inspection_environment")
+                or (incomplete_video(info) and (
+                    info.get("inspection_environment") != inspection_environment()
+                    or (not info.get("inspector") and inspection_environment() != "none")
+                ))
+            )
+            if not stored or refresh:
                 try:
                     current = characteristics(file)
                 except (Error, OSError, ValueError, SyntaxError):
                     continue
                 # Preserve the source fingerprint and any earlier measurements
                 # that a currently unavailable inspector cannot reproduce.
-                updated = dict(info)
+                # Older index entries did not distinguish unknown HDR from SDR.
+                updated = dict(info) if info.get("inspection_environment") else {
+                    k: v for k, v in info.items() if k == "source"
+                }
                 updated.update({k: v for k, v in current.items() if v is not None})
                 if updated != info or not stored:
                     self.db.execute(
