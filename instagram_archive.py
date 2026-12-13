@@ -482,10 +482,13 @@ class Archive:
                     previous=previous if previous and not self.filtered(previous) else None,
                 )
             except Expired:
-                if self.plan.get("capture"):
-                    raise Error("Captured media URL expired. Capture the target again in Chrome.") from None
                 self.c.log("Refreshing expired media URL.")
-                if category in ("Stories", "Highlights"):
+                if self.plan.get("capture"):
+                    from instagram_capture import refresh_captured
+                    if not self.plan.get("automatic"):
+                        raise Error("Captured media URL expired. Enable automatic navigation or capture the target again.") from None
+                    fresh = refresh_captured(self.c, self.plan, category, key, post)
+                elif category in ("Stories", "Highlights"):
                     reel = (
                         "highlight:" + key
                         if category == "Highlights"
@@ -644,13 +647,31 @@ class Archive:
                 for i in children
             ):
                 post = self.c.post(post["code"])
+        detail_failure = False
+        if (self.plan.get("capture") and self.plan.get("automatic")
+                and category in ("Posts", "Reels", "Tagged") and not post.get("_capture_detail")):
+            from instagram_capture import refresh_captured
+            from instagram_capture_index import merge_media
+            from instagram_api import Unavailable
+            try:
+                fresh = refresh_captured(self.c, self.plan, category, key, post)
+                post = merge_media(post, fresh)
+            except Unavailable:
+                if post.get("_capture_incomplete"):
+                    raise Error("Incomplete media could not be resolved on its detail page.") from None
+                detail_failure = True
+                self.c.log("Detail metadata unavailable. Retaining offered collection representation; quality is unverified.")
         if pk(post) != pid:
             raise Error("Instagram post changed.")
+        if post.get("_capture_incomplete"):
+            raise Error("Incomplete captured media. Enable automatic navigation to resolve it.")
         items = parts(post)
         before = self.skipped
         for i, item in enumerate(items, 1):
             check(self.c.stop)
             self.store(folder, category, key, name, post, item, i)
+        if detail_failure:
+            raise Error("Detail acquisition incomplete; available representation retained.")
         if public and before == self.skipped:
             self.db.execute(
                 "insert or replace into posts values(?,?,?)",

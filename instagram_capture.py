@@ -3,8 +3,8 @@
 import re
 from urllib.parse import urlsplit
 
-from instagram_api import Error, Intervention, pk, cdn, normalize
-from instagram_archive import digest, avatar
+from instagram_api import Error, Intervention, Unavailable, pk, cdn, normalize
+from instagram_archive import digest, avatar, parts
 from instagram_capture_index import CaptureIndex
 
 CATEGORIES = ("Posts", "Reels", "Tagged", "Stories", "Highlights", "Profile Pictures")
@@ -109,3 +109,61 @@ def discover_capture(c, url, kind, value, detail):
     c.log(f"Captured {sum(counts.values())} entries in {len(counts)} albums. "
           "Only media delivered during this browsing session is included.")
     return tree
+
+
+def refresh_captured(c, plan, category, key, post):
+    """Acquire detail through ordinary browser navigation, never API replay."""
+    if not plan.get("automatic"):
+        raise Unavailable("Automatic navigation is required for targeted media refresh.")
+    author = owner(post)
+    if category in ("Posts", "Reels", "Tagged"):
+        code = post.get("code")
+        if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", code):
+            raise Unavailable("Captured post has no supported detail link.")
+        args = ("Post", code, "reel" if category == "Reels" or post.get("product_type") == "clips" else "")
+    elif category == "Stories":
+        args = ("Stories", author["username"], pk(post))
+    elif category == "Highlights":
+        args = ("Highlights", key, "")
+    elif category == "Profile Pictures":
+        args = ("Profile", author["username"], "avatar")
+    else:
+        raise Unavailable("Captured media has no supported refresh route.")
+    c.log("Opening the captured media's detail page in Chrome.")
+    result = c.capture(*args)
+    index = result.get("index")
+    try:
+        if result.get("viewer") != c.viewer:
+            raise Intervention("Capture account changed. Discover again.")
+        user = result.get("user")
+        if (not isinstance(user, dict) or pk(user) != pk(author)
+                or str(user.get("username", "")).lower() != author["username"].lower()):
+            raise Error("Captured media owner changed.")
+        if category == "Profile Pictures":
+            fresh = avatar(user)
+            if pk(fresh) != pk(post):
+                raise Error("Profile picture changed. Discover again.")
+            return fresh
+        records = index.records() if isinstance(index, CaptureIndex) else result.get("records", [])
+        for record in records:
+            fresh = record.get("item")
+            if not isinstance(fresh, dict) or pk(fresh) != pk(post):
+                continue
+            fresh_owner = owner(fresh)
+            if (pk(fresh_owner) != pk(author) or fresh_owner["username"].lower() != author["username"].lower()):
+                raise Error("Captured media owner changed.")
+            if category in ("Posts", "Reels", "Tagged"):
+                if fresh.get("code") != post.get("code") or record.get("category") not in ("Posts", "Reels"):
+                    raise Error("Captured post identity changed.")
+            elif record.get("category") != category or record.get("key", "") != key:
+                raise Error("Captured collection identity changed.")
+            if fresh.get("_capture_incomplete"):
+                raise Unavailable("Detail page returned incomplete media.")
+            parts(fresh)
+            # Do not keep expired signed URLs as preferred candidates when
+            # this is a refresh. Merge at the caller only for enrichment.
+            return fresh
+        raise Unavailable("No matching media representation on the detail page.")
+    finally:
+        if isinstance(index, CaptureIndex):
+            index.close()

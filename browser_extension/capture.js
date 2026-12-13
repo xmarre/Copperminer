@@ -920,7 +920,7 @@ class BrowserCapture {
         automatic: this.automatic, stats: {...this.stats}, coverage: {...this.coverage},
         stopReason: this.stopReason};
       await this.detach();
-      if (this.closed || this.state !== "finishing") return;
+      if (this.closed || this.c.closed || this.state !== "finishing") return;
       this.snapshot = {...snapshot, records: this.drain()};
       this.state = "finished";
       this.render(this);
