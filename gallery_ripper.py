@@ -5916,6 +5916,7 @@ class GalleryRipperApp(tb.Window):
         if ig_plan or instagram_api.matches(root_url):
             workers = 1
         self.log(f"Starting download of {len(selected)} albums with {1 if avp_browser else workers} workers...")
+        self.stop_flag.clear()
         self.download_thread = threading.Thread(
             target=self.download_worker,
             args=(selected, output_dir, root_url, workers, polite, quick_scan, archive_data),

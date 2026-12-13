@@ -9,6 +9,7 @@ import sqlite3
 import threading
 from contextlib import closing, contextmanager
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
 
 from instagram_api import (
@@ -19,6 +20,7 @@ from instagram_api import (
     Intervention,
     PacingCancelled,
     check,
+    normalize,
     parse,
     pk,
     sequence,
@@ -104,6 +106,7 @@ def discover(url, log, stop=None, source="", polite=False):
             (node or tree)["albums"].append(dict(name=name or category, url=handle))
 
         if kind == "Direct":
+            plan["value"] = normalize(value)
             add("Direct")
         elif kind == "Post":
             item = c.post(value)
@@ -218,7 +221,7 @@ def database(root):
     root.mkdir(exist_ok=True, parents=True)
     db = sqlite3.connect(root / ".instagram.sqlite3")
     version = db.execute("pragma user_version").fetchone()[0]
-    if version not in (0, 1):
+    if version not in (0, 1, 2):
         db.close()
         raise Error("Unsupported Instagram index version. Update Copperminer.")
     db.executescript("""
@@ -226,7 +229,8 @@ def database(root):
       CREATE TABLE IF NOT EXISTS files(id TEXT, path TEXT PRIMARY KEY, size INTEGER);
       CREATE INDEX IF NOT EXISTS by_media ON files(id);
       CREATE TABLE IF NOT EXISTS scans(id TEXT PRIMARY KEY, head TEXT);
-      PRAGMA user_version=1;
+      CREATE TABLE IF NOT EXISTS posts(scope TEXT, pid TEXT, members TEXT, PRIMARY KEY(scope,pid));
+      PRAGMA user_version=2;
     """)
     return db
 
@@ -294,7 +298,8 @@ class Archive:
                 try:
                     os.link(existing, dest)
                 except OSError:
-                    tmp = base.with_suffix(".copy")
+                    with NamedTemporaryFile(dir=folder, delete=False) as copy:
+                        tmp = Path(copy.name)
                     try:
                         shutil.copyfile(existing, tmp)
                         check(self.c.stop)
@@ -315,6 +320,12 @@ class Archive:
                     )
                     fresh = self.c.stories(reel, pid)[0]
                 elif category == "Profile Pictures":
+                    if not self.c.viewer:
+                        user = self.plan["user"]
+                        updated = self.c.profile(user["username"])
+                        if pk(updated) != pk(user):
+                            raise Error("Profile changed.")
+                        self.plan["user"] = updated
                     fresh = self.picture()
                 elif post.get("code"):
                     fresh = self.c.post(post["code"])
@@ -351,7 +362,8 @@ class Archive:
                 width=item.get("original_width"),
                 height=item.get("original_height"),
             )
-            tmp = base.with_suffix(".json.tmp")
+            with NamedTemporaryFile(dir=folder, delete=False) as sidecar:
+                tmp = Path(sidecar.name)
             try:
                 tmp.write_text(
                     json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -367,7 +379,7 @@ class Archive:
             if pk(full) != pk(user):
                 raise Error("Profile changed.")
             return avatar(full)
-        return avatar(self.c.profile(user["username"]))
+        return avatar(user)
 
     def batches(self, category, key):
         p = self.plan
@@ -385,6 +397,68 @@ class Archive:
         else:
             yield from self.c.pages(p["user"], category)
 
+    def entry(self, post, category, key, name, user, sync):
+        pid = pk(post)
+        folder = self.folder(user or post.get("user"), category, key, name)
+        public = sync and not self.c.viewer
+        if public and self.quick:
+            cached = self.db.execute(
+                "select members from posts where scope=? and pid=?", (pk(user), pid)
+            ).fetchone()
+            if cached:
+                members = json.loads(cached[0])
+                for i, mid in enumerate(members, 1):
+                    base = folder / f"{pid}_{i:02}_{mid}"
+                    file = self.existing("media:" + mid)
+                    if (
+                        not file
+                        or not base.with_suffix(file.suffix).is_file()
+                        or (self.sidecars and not base.with_suffix(".json").is_file())
+                    ):
+                        break
+                else:
+                    self.reused += len(members)
+                    return
+        if public:
+            if not post.get("code"):
+                raise Error("Missing public post code.")
+            post = self.c.post(post["code"])
+        elif category in ("Posts", "Reels", "Tagged") and post.get("code"):
+            # Some feed responses contain only the cover or a partial carousel.
+            children = post.get("carousel_media") or [post]
+            if (
+                post.get("media_type") == 8
+                and (
+                    not post.get("carousel_media")
+                    or len(children)
+                    != int(post.get("carousel_media_count") or len(children))
+                )
+            ) or any(
+                (
+                    i.get("media_type") == 2
+                    and not (i.get("video_versions") or i.get("video_dash_manifest"))
+                )
+                or (
+                    i.get("media_type") == 1
+                    and not (i.get("image_versions2") or {}).get("candidates")
+                )
+                for i in children
+            ):
+                post = self.c.post(post["code"])
+        if pk(post) != pid:
+            raise Error("Instagram post changed.")
+        items = parts(post)
+        before = self.skipped
+        for i, item in enumerate(items, 1):
+            check(self.c.stop)
+            self.store(folder, category, key, name, post, item, i)
+        if public and before == self.skipped:
+            self.db.execute(
+                "insert or replace into posts values(?,?,?)",
+                (pk(user), pid, json.dumps([pk(x) for x in items])),
+            )
+            self.db.commit()
+
     def collection(self, category, key, name):
         c, p = self.c, self.plan
         user = p.get("user")
@@ -401,6 +475,7 @@ class Archive:
             self.db.execute("delete from scans where id=?", (scan,))
             self.db.commit()
         head, window, seen = [], [], set()
+        failures = 0
         for batch in self.batches(category, key):
             for post in batch:
                 check(c.stop)
@@ -408,17 +483,16 @@ class Archive:
                 if pid in seen:
                     continue
                 seen.add(pid)
-                if sync and not c.viewer:
-                    if not post.get("code"):
-                        raise Error("Missing public post code.")
-                    post = c.post(post["code"])
-                    if pk(post) != pid:
-                        raise Error("Public post changed.")
-                owner = user or post.get("user")
-                folder = self.folder(owner, category, key, name)
-                for i, item in enumerate(parts(post), 1):
-                    check(c.stop)
-                    self.store(folder, category, key, name, post, item, i)
+                try:
+                    self.entry(post, category, key, name, user, sync)
+                except Intervention:
+                    raise
+                except Error as exc:
+                    failures += 1
+                    c.log(f"{category} entry {pid} incomplete. {exc}")
+                    if failures >= 3:
+                        raise Error("Repeated media failures. Retry this collection.")
+                    continue
                 if sync and not (post.get("pinned_for_users") or post.get("is_pinned")):
                     if len(head) < 12:
                         head.append(pid)
@@ -433,6 +507,8 @@ class Archive:
             )
             if prior and window == prior and len(prior) == 12:
                 break
+        if failures:
+            raise Error(f"{failures} incomplete entries.")
         if not seen:
             c.log("Empty collection.")
         if sync and len(head) == 12:

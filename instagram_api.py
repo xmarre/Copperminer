@@ -2,6 +2,7 @@
 
 import hashlib
 import http.cookiejar
+import warnings
 import json
 import re
 from contextlib import contextmanager
@@ -149,7 +150,10 @@ def cookies(source):
             jar = getattr(browser_cookie3, source)(domain_name="instagram.com")
         else:
             jar = http.cookiejar.MozillaCookieJar(source)
-            jar.load(ignore_discard=True)
+            # MozillaCookieJar can include a malformed input line in a warning.
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                jar.load(ignore_discard=True)
         values = {}
         for c in jar:
             if (
@@ -221,6 +225,8 @@ def classify(response, data=None, media=False):
         any(s in message for s in ("challenge", "checkpoint", "two_factor", "consent"))
         or data.get("two_factor_required")
         or data.get("challenge")
+        or data.get("checkpoint_url")
+        or data.get("challenge_url")
     ):
         raise Intervention(
             "Complete Instagram verification in your browser and reimport cookies."
@@ -237,6 +243,7 @@ def classify(response, data=None, media=False):
 
 class Client:
     def __init__(self, source, log, stop, polite=False):
+        values = cookies(source)
         self.log, self.stop, self.polite = log, stop, polite
         self.web, self.files = PacedSession(), PacedSession()
         for session in (self.web, self.files):
@@ -244,7 +251,6 @@ class Client:
             session.headers["User-Agent"] = (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
             )
-        values = cookies(source)
         self.viewer = values.get("ds_user_id", "")
         self.scope = hashlib.sha256(self.viewer.encode()).hexdigest()[:20]
         for k, v in values.items():
@@ -476,6 +482,8 @@ class Client:
                 raise Error(
                     "Incomplete or cyclic Instagram pagination. Restart discovery."
                 )
+            if not more and nxt:
+                raise Error("Contradictory Instagram pagination response.")
             yield items
             if not more:
                 return
@@ -490,6 +498,15 @@ class Client:
         reel = reels.get(key) or next(
             (v for v in data.get("reels_media", []) if str(v.get("id")) == key), None
         )
+        if (
+            not reel
+            and not story
+            and not key.startswith("highlight:")
+            and data.get("reels") == {}
+            and data.get("reels_media") == []
+            and data.get("status") == "ok"
+        ):
+            return []
         if not reel:
             raise Error(
                 "Story expired or unavailable."
