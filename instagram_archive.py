@@ -573,7 +573,11 @@ class Archive:
     def batches(self, category, key):
         p = self.plan
         if p.get("capture"):
-            yield p["captured"][category + ":" + key]
+            from instagram_capture_index import CaptureIndex
+            if isinstance(p["captured"], CaptureIndex):
+                yield from p["captured"].batches(category + ":" + key)
+            else:
+                yield p["captured"][category + ":" + key]
         elif category == "Direct":
             url = p["value"]
             yield [dict(pk=str(int(digest(urlsplit(url).path), 16)), direct=url)]

@@ -370,6 +370,7 @@ class BrowserCapture {
     this.state = "ready";
     this.reason = "";
     this.records = new Map();
+    this.observations = 0;
     this.stats = {responses: 0, bodies: 0, roots: 0, candidates: 0, normalized: 0, bootstrap: 0};
     this.pending = new Map();
     this.inflight = new Map();
@@ -590,13 +591,23 @@ class BrowserCapture {
     const bytes = size(entry);
     const total = this.bytes - (previous ? size(previous) : 0) + bytes;
     if (total > CAPTURE_MAX_SNAPSHOT || (!previous && this.records.size >= CAPTURE_MAX_ENTRIES)) {
+      // A single response can exceed the queue's bound. Do not silently
+      // discard it or continue scanning after this condition.
       this.stopReason = "memory-limit";
       return;
     }
     this.bytes = total;
     this.records.set(key, entry);
+    this.observations++;
   }
 
+
+  drain() {
+    const records = [...this.records.values()];
+    this.records.clear();
+    this.bytes = 0;
+    return records;
+  }
 
   active() {
     return !this.closed && !this.c.closed && this.state === "recording";
@@ -731,7 +742,7 @@ class BrowserCapture {
         if (links.size >= 10000) throw new Error("limit");
         links.add(link);
       }
-      const now = [page.height, page.top, links.size, this.records.size, this.stats.responses].join(":");
+      const now = [page.height, page.top, links.size, this.observations, this.stats.responses].join(":");
       stable = page.bottom && now === signature ? stable + 1 : 0;
       signature = now;
       this.render(this);
@@ -817,14 +828,14 @@ class BrowserCapture {
           route.key !== final.route.key || identity.route.category !== route.category ||
           identity.route.key !== route.key) { await this.fail("scope"); return; }
       if (this.closed || this.state !== "finishing") return;
-      if (!this.records.size || !this.user) { await this.fail("empty"); return; }
+      if (!this.observations || !this.user) { await this.fail("empty"); return; }
       this.c.documentId = final.documentId;
       const snapshot = {state: "finished", viewer: this.viewer, user: this.user,
-        records: [...this.records.values()], stats: {...this.stats}, coverage: {...this.coverage},
+        stats: {...this.stats}, coverage: {...this.coverage},
         stopReason: this.stopReason};
       await this.detach();
       if (this.closed || this.state !== "finishing") return;
-      this.snapshot = snapshot;
+      this.snapshot = {...snapshot, records: this.drain()};
       this.state = "finished";
       this.render(this);
     } catch (e) {

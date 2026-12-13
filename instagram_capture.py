@@ -1,11 +1,11 @@
 """Validate and index a bounded snapshot of explicitly captured Instagram media."""
 
 import re
-from collections import defaultdict
 from urllib.parse import urlsplit
 
 from instagram_api import Error, Intervention, pk, cdn, normalize
 from instagram_archive import digest, avatar
+from instagram_capture_index import CaptureIndex
 
 CATEGORIES = ("Posts", "Reels", "Tagged", "Stories", "Highlights", "Profile Pictures")
 
@@ -31,9 +31,13 @@ def discover_capture(c, url, kind, value, detail):
             raise Error("Capture URL does not match the requested post.")
         capture_detail = "reel" if segments[-2] in ("reel", "reels", "tv") else ""
     snapshot = c.capture(kind, value, capture_detail)
-    records = snapshot.get("records")
-    if not isinstance(records, list) or not records or len(records) > 5000:
-        raise Intervention("No supported media metadata captured. Browse the target and capture again.")
+    index = snapshot.get("index")
+    if not isinstance(index, CaptureIndex):
+        index = CaptureIndex()
+        records = snapshot.get("records")
+        if not isinstance(records, list):
+            raise Error("Invalid browser capture result.")
+        index.add(records)
     if snapshot.get("viewer") != c.viewer:
         raise Intervention("Capture account changed. Discover again.")
     user = snapshot.get("user")
@@ -45,9 +49,8 @@ def discover_capture(c, url, kind, value, detail):
         raise Error("Invalid capture target account.")
     if kind in ("Profile", "Stories") and name.lower() != value.lower():
         raise Error("Captured profile does not match the requested target.")
-    collections = defaultdict(dict)
     labels = {}
-    for record in records:
+    for record in index.records():
         if not isinstance(record, dict):
             raise Error("Invalid capture record.")
         category, key, item = record.get("category"), record.get("key", ""), record.get("item")
@@ -72,35 +75,36 @@ def discover_capture(c, url, kind, value, detail):
             if category != required:
                 raise Error("Captured collection does not match the requested profile tab.")
         handle = category + ":" + key
-        collections[handle][pk(item)] = item
         labels[handle] = category if not key else "Highlight " + key
     # A profile picture is a separate representation of the target profile,
     # never an arbitrary image URL from the response.
     if kind == "Profile" and not detail and any(cdn(str(user.get(k, ""))) for k in
             ("profile_pic_url", "profile_pic_url_hd")):
         picture = avatar(user)
-        collections["Profile Pictures:"][pk(picture)] = picture
+        index.add([{"category": "Profile Pictures", "key": "", "item": picture}])
         labels["Profile Pictures:"] = "Profile Pictures"
+    counts = index.counts()
+    if not counts:
+        raise Intervention("No supported media metadata captured. Browse the target and capture again.")
 
     plan = dict(kind=kind, value=value, detail=detail, scope=c.scope, root=digest(url),
-                user=user, albums={}, captured={}, capture=True, incomplete=True)
+                user=user, albums={}, captured=index, capture=True, incomplete=True)
     tree = dict(name="@" + name + " (captured)", type="category", url="ig:root",
-                adapter="instagram", albums=[], children=[], _instagram=plan)
-    for handle, items in collections.items():
+                adapter="instagram", albums=[], children=[], incomplete=True, _instagram=plan)
+    for handle, count in counts.items():
         category, key = handle.split(":", 1)
         album = "ig:" + handle
         plan["albums"][album] = (category, key, labels[handle])
-        plan["captured"][handle] = list(items.values())
-        tree["albums"].append(dict(name=labels[handle] + " (" + str(len(items)) + " captured)", url=album))
+        tree["albums"].append(dict(name=labels[handle] + " (" + str(count) + " captured)", url=album))
     coverage = snapshot.get("coverage", {})
     if isinstance(coverage, dict):
         for handle, status in coverage.items():
             if isinstance(handle, str) and re.fullmatch(r"(?:Posts|Reels|Tagged|Stories|Highlights):[0-9]*", handle) and status in (
-                    "visible-end", "page-observed", "no-main", "network-busy", "step-limit", "memory-limit", "time-limit"):
+                    "visible-end", "pagination-end", "pagination-stalled", "page-observed", "no-main", "network-busy", "step-limit", "memory-limit", "time-limit"):
                 c.log(f"Browser scan {handle.rstrip(':')}: {status}.")
     if snapshot.get("stopReason") in ("memory-limit", "time-limit"):
         c.log("Browser capture reached its bounded resource limit. Retaining captured entries; "
               "collection coverage is incomplete.")
-    c.log(f"Captured {sum(len(x) for x in collections.values())} entries in {len(collections)} albums. "
+    c.log(f"Captured {sum(counts.values())} entries in {len(counts)} albums. "
           "Only media delivered during this browsing session is included.")
     return tree

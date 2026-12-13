@@ -353,9 +353,9 @@ function renderCapture(s) {
   if (!s) return;
   const messages = {
     ready: "Ready to capture " + s.kind + " " + s.value + ". Click Start capture.",
-    recording: (s.automatic ? "Automatic capture running. " : "Recording. Browse the target. ") + "Captured entries: " + s.records.size,
+    recording: (s.automatic ? "Automatic capture running. " : "Recording. Browse the target. ") + "Captured entries: " + s.observations,
     finishing: "Finishing capture...",
-    finished: "Captured " + s.records.size + " entries. Select albums in Copperminer.",
+    finished: "Captured " + s.observations + " entries. Select albums in Copperminer.",
     failed: "Capture stopped. " + (s.reason || "Reconnect and start again."),
   };
   $("captureStatus").textContent = messages[s.state];
@@ -405,8 +405,10 @@ async function captureCommand(c, request) {
       return captureResult(result);
     }
     if (s.state === "failed") await s.detach();
+    const records = ["recording", "finishing"].includes(s.state) ? s.drain() : [];
     return captureResult({state: s.state, reason: s.reason, stats: {...s.stats},
-      count: s.records.size, category: s.route?.category || ""});
+      viewer: s.viewer, user: s.user, records, count: s.observations,
+      category: s.route?.category || ""});
   } catch {
     return {error: "tab"};
   }

@@ -549,7 +549,10 @@ class Client:
             raise Error("Browser capture requires an identified Chrome account.")
         if kind not in ("Profile", "Post", "Stories", "Highlights"):
             raise Error("Open a profile, post, story or highlight in Chrome before capture.")
+        from instagram_capture_index import CaptureIndex
+        index = CaptureIndex()
         retain_connection = False
+        handed_off = False
         try:
             def command(path, params):
                 try:
@@ -579,6 +582,12 @@ class Client:
                 check(self.stop)
                 result = command("capture/status", {})
                 new_state = result.get("state")
+                if new_state in ("recording", "finishing", "finished"):
+                    records = result.get("records", [])
+                    if (not isinstance(records, list) or len(records) > 5000 or
+                            (records and result.get("viewer") != self.viewer)):
+                        raise Error("Invalid browser capture batch.")
+                    index.add(records)
                 if new_state in ("finished", "failed"):
                     stats = result.get("stats")
                     fields = ("responses", "bodies", "roots", "bootstrap", "candidates", "normalized")
@@ -588,6 +597,9 @@ class Client:
                             f"{key}={stats[key]}" for key in fields))
                 if new_state == "finished":
                     retain_connection = True
+                    result.pop("records", None)
+                    result["index"] = index
+                    handed_off = True
                     return result
                 if new_state == "failed":
                     reason = result.get("reason")
@@ -614,7 +626,7 @@ class Client:
                 category, count = result.get("category"), result.get("count")
                 if (automatic and new_state == "recording" and
                         category in ("Posts", "Reels", "Tagged", "Stories", "Highlights") and
-                        type(count) is int and 0 <= count <= 5000):
+                        type(count) is int and 0 <= count <= 10**9):
                     now = time.monotonic()
                     if progress is None or progress[0] != category or (
                             progress[1] != count and now - last_report >= 10):
@@ -637,6 +649,8 @@ class Client:
                 pass
             raise
         finally:
+            if not handed_off:
+                index.close()
             if not retain_connection:
                 # The extension detaches when its next local poll fails.
                 instagram_bridge.disconnect()
