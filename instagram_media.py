@@ -572,15 +572,24 @@ def needs_upgrade(row, info):
         return True
     if info.get("source") == signature(row):
         return False
-    advertised = score(row)[1:4]
-    measured = measured_rank(info)
-    if advertised != measured:
-        return advertised > measured
+    hdr, pixels, rate = score(row)[1:4]
+    if hdr and info.get("hdr") is not True:
+        return True
+    if not hdr and info.get("hdr") is True:
+        return False
+    # Missing candidate dimensions or frame rate are not evidence of lower
+    # quality. Compare declared values only; the final guard checks the file.
+    measured_pixels = (info.get("width") or 0) * (info.get("height") or 0)
+    if pixels and pixels != measured_pixels:
+        return pixels > measured_pixels
+    measured_rate = fps(info)
+    if rate and rate != measured_rate:
+        return rate > measured_rate
     return bool(
         codec(row)
         and codec(row) == codec(info)
-        and bitrate(info)
-        and bitrate(row) > bitrate(info)
+        and bitrate(row)
+        and (not bitrate(info) or bitrate(row) > bitrate(info))
     )
 
 
