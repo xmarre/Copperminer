@@ -1,0 +1,842 @@
+import io
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import unittest
+from contextlib import closing, nullcontext
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import requests
+from PIL import Image
+
+import gallery_ripper as gr
+import instagram_api as api
+import instagram_archive as archive
+import instagram_media as media
+
+CDN = "https://test.cdninstagram.com/"
+ROOT = api.WEB + "example/"
+USER = {"pk": "57", "username": "example"}
+
+
+def photo(number):
+    return dict(
+        pk=str(number),
+        media_type=1,
+        user=USER,
+        code="B",
+        image_versions2={"candidates": [{"url": CDN + str(number)}]},
+    )
+
+
+def jpeg():
+    buf = io.BytesIO()
+    Image.new("RGB", (32, 24)).save(buf, format="JPEG", icc_profile=b"test profile")
+    return buf.getvalue()
+
+
+def stream(data):
+    return nullcontext(
+        Mock(headers={"Content-Length": str(len(data))}, iter_content=lambda _: [data])
+    )
+
+
+def select(tree):
+    return [(a["name"], a["url"], []) for a in tree["albums"]] + [
+        a for child in tree.get("children", []) for a in select(child)
+    ]
+
+
+class Transport(unittest.TestCase):
+    def setUp(self):
+        self.c = api.Client("", lambda _: None, None)
+        self.addCleanup(self.c.close)
+
+    def test_routes(self):
+        for url, expected in [
+            ("m.instagram.com/_u/a.b/?igsh=abc", ("Profile", "a.b", "")),
+            ("https://instagr.am/p/A-b/embed/", ("Post", "A-b", "")),
+            (ROOT + "reel/A_1/?x=1", ("Post", "A_1", "")),
+            (ROOT + "tagged/", ("Profile", "example", "tagged")),
+            (api.WEB + "stories/name/123/", ("Stories", "name", "123")),
+            (api.WEB + "stories/highlights/22/", ("Highlights", "22", "")),
+            (api.WEB + "share/reel/Abc/", ("Share", "Abc", "")),
+            (CDN + "a.mp4", ("Direct", CDN + "a.mp4", "")),
+        ]:
+            self.assertEqual(gr.select_adapter_for_url(url), "instagram")
+            self.assertEqual(api.parse(url), expected)
+        for url in [
+            "https://instagram.com.example/p/X/",
+            "https://www.instagram.com@other.test/",
+            "https://cdninstagram.com.test/x",
+            "https://instagram.com/explore/",
+        ]:
+            with self.assertRaises(api.Error):
+                api.parse(url)
+        self.assertFalse(api.cdn("https://a.cdninstagram.com@other.test/"))
+
+    def test_embedded_data_and_public_pagination(self):
+        conn = dict(
+            edges=[dict(node=photo(1))],
+            page_info=dict(has_next_page=True, end_cursor="next"),
+        )
+        blocks = [
+            dict(xig_user_by_username=USER),
+            dict(
+                xig_user_by_username=dict(
+                    id="page", polaris_ordered_timeline_connection=conn
+                )
+            ),
+        ]
+        html = '<script type="application/json">' + json.dumps(blocks) + "</script>"
+        self.c.request = Mock(return_value=nullcontext(Mock(text=html)))
+        user = self.c.profile("example")
+        self.c.tokens = {"lsd": "", "av": "0"}
+        self.c.api = Mock(
+            return_value={
+                "data": {
+                    "node": {
+                        api.TIMELINE: dict(
+                            edges=[], page_info=dict(has_next_page=False)
+                        )
+                    }
+                }
+            }
+        )
+        self.assertEqual(list(self.c.pages(user, "Posts")), [[photo(1)], []])
+        self.assertEqual(
+            json.loads(self.c.api.call_args.kwargs["variables"])["id"], "page"
+        )
+
+    def test_browser_profile_and_stop(self):
+        with (
+            tempfile.TemporaryDirectory() as d,
+            patch.dict(os.environ, LOCALAPPDATA=d),
+            patch("playwright.sync_api.sync_playwright") as driver,
+        ):
+            context = driver.return_value.__enter__.return_value.chromium.launch_persistent_context.return_value
+            page = Mock(url=api.WEB)
+            page.is_closed.return_value = False
+            context.pages = [page]
+            context.cookies.return_value = [
+                dict(name=k, value="7") for k in (*api.REQUIRED, "other")
+            ]
+            self.assertEqual(
+                set(api.browser_login(lambda _: None, None)), set(api.REQUIRED)
+            )
+            context.close.assert_called_once()
+            stop = threading.Event()
+            stop.set()
+            with self.assertRaises(api.PacingCancelled):
+                api.browser_login(lambda _: None, stop)
+
+    def test_profile_fallback_and_authenticated_post(self):
+        self.c.viewer = "9"
+        self.c.api = Mock(
+            side_effect=[
+                api.Unavailable(),
+                dict(users=[dict(user=USER)]),
+                dict(items=[photo(1)]),
+            ]
+        )
+        self.assertEqual(self.c.profile("example"), USER)
+        self.assertEqual(self.c.post("B"), photo(1))
+        self.c.api.assert_called_with("media/1/info/")
+
+    def test_auth_and_rate(self):
+        for status, data, expected in [
+            (429, {}, "45"),
+            (401, {}, "sign-in"),
+            (400, {"message": "challenge_required"}, "verification"),
+            (200, {"two_factor_required": True}, "verification"),
+            (200, {"message": "feedback_required"}, "rate limit"),
+        ]:
+            with self.assertRaisesRegex(api.Intervention, expected):
+                api.classify(
+                    Mock(status_code=status, headers={"Retry-After": "45"}), data
+                )
+        with self.assertRaises(api.Expired):
+            api.classify(Mock(status_code=403, headers={}), media=True)
+        with self.assertRaisesRegex(api.Error, "permissions"):
+            api.classify(Mock(status_code=403, headers={}))
+
+    def test_cookie_filter_and_isolation(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cookies"
+            path.write_text(
+                "# Netscape HTTP Cookie File\n"
+                + "".join(
+                    f".instagram.com\tTRUE\t/\tTRUE\t\t{k}\t{v}\n"
+                    for k, v in [
+                        ("ds_user_id", "9"),
+                        ("csrftoken", "a"),
+                        ("sessionid", "b"),
+                        ("other", "c"),
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            client = api.Client(str(path), print, None)
+            self.addCleanup(client.close)
+            self.assertEqual(client.viewer, "9")
+            self.assertFalse(client.files.cookies)
+            self.assertNotIn("other", client.web.cookies)
+            with self.assertRaises(api.Error):
+                with client.request("https://other.test/"):
+                    pass
+            client.api = Mock(return_value={"user": {"pk": 10}})
+            with self.assertRaises(api.Intervention):
+                client.validate()
+            path.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+            with self.assertRaises(api.Intervention):
+                api.cookies(str(path))
+
+    def test_no_sensitive_exception(self):
+        self.c.web.request = Mock(side_effect=requests.ConnectionError("hidden-value"))
+        with self.assertRaises(api.Error) as exc:
+            self.c.profile("example")
+        self.assertNotIn("hidden-value", str(exc.exception))
+        self.assertEqual(self.c.web.request.call_count, 3)
+
+    def test_authenticated_pages(self):
+        self.c.viewer = "9"
+        for cat in ("Reels", "Tagged", "Posts"):
+
+            def page(n, more):
+                if cat == "Reels":
+                    return dict(
+                        items=[dict(media=photo(n))],
+                        paging_info=dict(
+                            max_id="next" if more else None, more_available=more
+                        ),
+                    )
+                return dict(
+                    items=[photo(n)],
+                    more_available=more,
+                    next_max_id="next" if more else None,
+                )
+
+            self.c.api = Mock(side_effect=[page(1, True), page(2, False)])
+            self.assertEqual(list(self.c.pages(USER, cat)), [[photo(1)], [photo(2)]])
+            self.assertEqual(self.c.api.call_args.kwargs["max_id"], "next")
+            self.c.api = Mock(return_value=page(1, True))
+            with self.assertRaisesRegex(api.Error, "cyclic"):
+                list(self.c.pages(USER, cat))
+
+    def test_story_and_expiry(self):
+        self.c.viewer = "9"
+        self.c.api = Mock(
+            return_value=dict(reels={"57": dict(items=[photo(1), photo(2)])})
+        )
+        self.assertEqual(self.c.stories("57", "2"), [photo(2)])
+        with self.assertRaisesRegex(api.Error, "expired"):
+            self.c.stories("57", "3")
+        self.c.api.return_value = {"reels": {}, "reels_media": [], "status": "ok"}
+        self.assertEqual(self.c.stories("57"), [])
+        with self.assertRaises(api.Error):
+            self.c.stories("highlight:57")
+
+    def test_story_response_variants(self):
+        self.c.viewer = "9"
+        reel = dict(id="57", items=[photo(1)])
+        for data in (
+            dict(reels={}),
+            dict(reels_media=[]),
+            dict(reels={}, reels_media=[]),
+        ):
+            self.c.api = Mock(return_value=dict(data, status="ok"))
+            self.assertEqual(self.c.stories("57"), [])
+            with self.assertRaisesRegex(api.Error, "expired"):
+                self.c.stories("57", "1")
+            with self.assertRaises(api.Error):
+                self.c.stories("highlight:57")
+        for data in (
+            dict(reels={"57": reel}),
+            dict(reels_media=[reel]),
+            dict(reels={"57": reel}, reels_media=[reel]),
+        ):
+            self.c.api = Mock(return_value=data)
+            self.assertEqual(self.c.stories("57"), [photo(1)])
+        for data in (
+            {},
+            dict(reels=None),
+            dict(reels_media={}),
+            dict(reels_media=[None]),
+            dict(reels={"57": {}}),
+            dict(reels_media=[], status="fail"),
+        ):
+            self.c.api = Mock(return_value={"status": "ok", **data})
+            with self.assertRaises(api.Error):
+                self.c.stories("57")
+
+    def test_private(self):
+        with patch.object(
+            api.Client, "profile", return_value=dict(USER, is_private=True)
+        ):
+            with self.assertRaisesRegex(api.Intervention, "Private"):
+                archive.discover(ROOT, print)
+
+
+class Storage(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.base = self.root / "file"
+        self.log = []
+        self.c = api.Client("", self.log.append, threading.Event())
+        self.addCleanup(self.c.close)
+        self.c.request = Mock(side_effect=lambda *a, **kw: stream(jpeg()))
+        self.c.viewer = "9"
+        self.c.validate = Mock()
+        self.c.profile = Mock(return_value=USER)
+        self.c.api = Mock(
+            return_value={"tray": [{"id": "highlight:11", "title": "a/b⭐"}]}
+        )
+        client = patch.object(archive, "Client", return_value=self.c)
+        client.start()
+        self.addCleanup(client.stop)
+
+    def test_auxiliary_gainmap_identification(self):
+        for hdr in (False, True):
+            aux = Image.new("RGB", (16, 12))
+            if hdr:
+                aux.encoderinfo = {
+                    "xmp": b"<apdi:AuxiliaryImageType>urn:com:apple:photo:2020:aux:hdrgainmap</apdi:AuxiliaryImageType>"
+                }
+            path = self.root / "pair.jpg"
+            Image.new("RGB", (32, 24)).save(
+                path, format="MPO", save_all=True, append_images=[aux]
+            )
+            info = media.characteristics(path)
+            self.assertTrue(info["mpf"])
+            self.assertEqual(info["hdr"], hdr)
+            self.assertEqual((info["width"], info["height"]), (32, 24))
+
+    def test_quality_and_gainmap_bytes(self):
+        item = photo(7)
+        item["image_versions2"]["candidates"] = [
+            dict(url=CDN + "a", width=900, height=900),
+            dict(url=CDN + "b", width=800, height=800, has_gain_map=True),
+        ]
+        self.assertEqual(media.choose(item)[0]["url"], CDN + "b")
+        buf = io.BytesIO()
+        Image.new("RGB", (32, 24)).save(
+            buf,
+            format="MPO",
+            icc_profile=b"test profile",
+            xmp=b'<rdf:Description hdrgm:Version="1.0"/>',
+            save_all=True,
+            append_images=[Image.new("RGB", (16, 12))],
+        )
+        data = buf.getvalue()
+        self.assertIn(b"MPF\x00", data)
+        self.assertEqual(data.count(b"\xff\xd8\xff"), 2)
+        self.c.request.side_effect = lambda *a, **kw: stream(data)
+        path = media.transfer(self.c, item, self.base, (0, 0))
+        self.assertEqual(path.read_bytes(), data)
+        with Image.open(path) as im:
+            self.assertEqual(im.info["icc_profile"], b"test profile")
+        self.c.request.side_effect = lambda *a, **kw: stream(data[:-32])
+        with self.assertRaises(api.Error):
+            media.transfer(self.c, item, self.base, (0, 0))
+        self.assertEqual(path.read_bytes(), data)
+
+    def test_broken_stream_cancel_and_filter(self):
+        self.assertIsNone(media.transfer(self.c, photo(1), self.base, (100, 0)))
+        self.c.request.side_effect = lambda *a, **kw: nullcontext(
+            Mock(headers={"Content-Length": "1500"}, iter_content=lambda _: [b"x"])
+        )
+        with self.assertRaises(api.Error):
+            media.transfer(self.c, photo(1), self.base, (0, 0))
+        self.c.stop.set()
+        with self.assertRaises(api.PacingCancelled):
+            media.transfer(self.c, photo(1), self.base, (0, 0))
+        self.assertFalse(list(self.root.iterdir()))
+
+    def test_damaged_and_protected_media(self):
+        self.base.write_bytes(b"\x00\x00\x00\x40ftypisom")
+        with self.assertRaises(api.Error):
+            media.inspect_file(self.base, True, True, (0, 0))
+        with self.assertRaises(api.Error):
+            media.choose(dict(media_type=2, video_dash_manifest="<!DOCTYPE MPD><MPD/>"))
+        with self.assertRaises(api.Error):
+            archive.parts(
+                dict(media_type=8, carousel_media=[photo(1)], carousel_media_count=2)
+            )
+
+    @unittest.skipUnless(media.ffmpeg(), "requires ffmpeg")
+    def test_mixed_carousel_and_split_tracks(self):
+        video = self.root / "v.mp4"
+        audio = self.root / "a.mp4"
+        for source, target, codec in [
+            ("color=size=64x64:duration=1", video, "mpeg4"),
+            ("sine=duration=1", audio, "aac"),
+        ]:
+            subprocess.run(
+                [
+                    media.ffmpeg(),
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    source,
+                    "-c",
+                    codec,
+                    str(target),
+                ],
+                check=True,
+            )
+        mpd = f"""<MPD><Period><AdaptationSet contentType="video">
+        <Representation width="64" height="64"><BaseURL>{CDN}v</BaseURL></Representation></AdaptationSet>
+        <AdaptationSet contentType="audio"><Representation><BaseURL>{CDN}a</BaseURL></Representation></AdaptationSet></Period></MPD>"""
+        clip = dict(pk="3", media_type=2, video_dash_manifest=mpd, has_audio=True)
+        self.c.post = Mock(
+            return_value=dict(
+                pk="4", media_type=8, carousel_media=[photo(2), clip], user=USER
+            )
+        )
+        self.c.request.side_effect = lambda url, **kw: stream(
+            {
+                CDN + "v": video.read_bytes(),
+                CDN + "a": audio.read_bytes(),
+                CDN + "2": jpeg(),
+            }[url]
+        )
+        url = api.WEB + "p/E/"
+        tree = gr.discover_or_load_gallery_tree(url, self.log.append)
+        gr.rip_galleries(
+            select(tree), self.root, self.log.append, url, ig_plan=tree["_instagram"]
+        )
+        self.assertEqual(
+            media.tracks(next(self.root.rglob("4_02_3.mp4"))), {b"soun", b"vide"}
+        )
+        self.assertTrue(list(self.root.rglob("4_01_2.jpg")))
+
+    def test_video_families_and_rates(self):
+        prog = dict(
+            url=CDN + "movie", width=720, height=1280, codecs="avc1.42", bitrate=100
+        )
+        for manifest in (
+            "<bad",
+            "<MPD><Period/><Period/></MPD>",
+            "<MPD><Period><ContentProtection/></Period></MPD>",
+        ):
+            item = dict(
+                media_type=2, video_versions=[prog], video_dash_manifest=manifest
+            )
+            self.assertEqual(media.choose(item)[0]["url"], prog["url"])
+            with self.assertRaises(api.Error):
+                media.choose(dict(item, video_versions=[]))
+        other = dict(prog, url=CDN + "other", codecs="vp09", bitrate=10000)
+        item = dict(media_type=2, video_versions=[prog, other])
+        self.assertEqual(media.choose(item)[0]["url"], prog["url"])
+        other["frameRate"] = "60000/1001"
+        self.assertEqual(media.choose(item)[0]["url"], other["url"])
+        self.assertAlmostEqual(media.fps(other), 59.94, places=2)
+
+    @unittest.skipUnless(media.ffmpeg(), "requires FFmpeg")
+    def test_progressive_audio_invariant(self):
+        video = self.root / "video.mp4"
+        sound = self.root / "sound.mp4"
+        for source, target, codec in [
+            ("color=size=64x64:rate=30:duration=1", video, "mpeg4"),
+            ("sine=duration=1", sound, "aac"),
+        ]:
+            subprocess.run(
+                [
+                    media.ffmpeg(),
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    source,
+                    "-c",
+                    codec,
+                    str(target),
+                ],
+                check=True,
+            )
+        manifest = f"""<MPD><Period><AdaptationSet contentType="audio">
+        <Representation><BaseURL>{CDN}audio</BaseURL></Representation></AdaptationSet></Period></MPD>"""
+        item = dict(
+            media_type=2,
+            video_versions=[dict(url=CDN + "video")],
+            video_dash_manifest=manifest,
+        )
+        self.c.request.side_effect = lambda url, **kw: stream(
+            (sound if url.endswith("audio") else video).read_bytes()
+        )
+        facts = {}
+        joined = media.transfer(self.c, item, self.base, (0, 0), verified=facts)
+        self.assertTrue(facts["audio"] and facts["video"])
+        if shutil.which("ffprobe"):
+            self.assertEqual(
+                (facts["width"], facts["height"], facts["fps"]), (64, 64, 30)
+            )
+        complete = joined.read_bytes()
+        self.c.request.reset_mock()
+        self.c.request.side_effect = lambda *a, **kw: stream(complete)
+        with patch.object(media, "ffmpeg", return_value=None):
+            media.transfer(self.c, item, self.base, (0, 0))
+        self.assertEqual(joined.read_bytes(), complete)
+        self.c.request.assert_called_once()
+        self.c.request.side_effect = lambda *a, **kw: stream(video.read_bytes())
+        with self.assertRaises(api.Error):
+            media.transfer(self.c, item, self.base, (0, 0))
+        self.assertEqual(joined.read_bytes(), complete)
+        item["video_dash_manifest"] = "<invalid"
+        item["has_audio"] = True
+        self.c.request.side_effect = [stream(video.read_bytes()), stream(complete)]
+        item["video_versions"].append(dict(url=CDN + "complete"))
+        self.assertEqual(
+            media.transfer(self.c, item, self.base, (0, 0)).read_bytes(), complete
+        )
+
+    @unittest.skipUnless(
+        media.ffmpeg() and shutil.which("ffprobe"), "requires FFmpeg and ffprobe"
+    )
+    def test_pq_video_stream_copy(self):
+        encoders = subprocess.check_output([media.ffmpeg(), "-v", "error", "-encoders"])
+        if b"libx265" not in encoders:
+            self.skipTest("requires libx265")
+        video, sound, joined = (
+            self.root / name for name in ("pq.mp4", "audio.mp4", "joined.mp4")
+        )
+        args = [media.ffmpeg(), "-v", "error", "-f", "lavfi", "-i"]
+        subprocess.run(
+            [
+                *args,
+                "color=size=128x80:rate=30:duration=1",
+                "-c:v",
+                "libx265",
+                "-pix_fmt",
+                "yuv420p10le",
+                "-x265-params",
+                "pools=none:log-level=error:hdr10=1:max-cll=1000,400:colorprim=9:transfer=16:colormatrix=9",
+                str(video),
+            ],
+            check=True,
+        )
+        subprocess.run(
+            [*args, "sine=duration=1", "-c:a", "aac", str(sound)], check=True
+        )
+        media.mux(video, sound, joined, None)
+
+        def hevc(path):
+            return subprocess.check_output(
+                [
+                    media.ffmpeg(),
+                    "-v",
+                    "error",
+                    "-i",
+                    str(path),
+                    "-map",
+                    "0:v:0",
+                    "-c:v",
+                    "copy",
+                    "-f",
+                    "hevc",
+                    "-",
+                ]
+            )
+
+        self.assertEqual(hevc(video), hevc(joined))
+        info = media.characteristics(joined)
+        self.assertTrue(info["hdr"] and info["audio"])
+        self.assertEqual(info["fps"], 30)
+
+    def test_reuse_filter_and_actual_quality(self):
+        tree = archive.discover(ROOT, self.log.append)
+        item = photo(1)
+        item["image_versions2"]["candidates"][0].update(
+            width=1200, height=900, is_hdr=True
+        )
+        self.c.pages = Mock(return_value=[[item]])
+
+        def run(category, minimum):
+            selected = [a for a in select(tree) if a[0] == category]
+            archive.download(
+                ROOT,
+                selected,
+                self.root,
+                self.log.append,
+                tree["_instagram"],
+                minimum=minimum,
+            )
+
+        run("Posts", (0, 0))
+        run("Tagged", (64, 64))
+        self.assertEqual(self.c.request.call_count, 1)
+        self.assertFalse(list(self.root.rglob("Tagged/*.jpg")))
+        self.assertTrue(list(self.root.rglob("Posts/*.jpg")))
+        with closing(
+            sqlite3.connect(self.root / "Instagram" / ".instagram.sqlite3")
+        ) as db:
+            facts = json.loads(db.execute("select facts from verified").fetchone()[0])
+            self.assertEqual(
+                (facts["width"], facts["height"], facts["hdr"]), (32, 24, False)
+            )
+        item["image_versions2"]["candidates"] = [
+            dict(url=CDN + "better", width=128, height=96)
+        ]
+        buf = io.BytesIO()
+        Image.new("RGB", (128, 96)).save(buf, format="JPEG")
+        self.c.request.side_effect = lambda *a, **kw: stream(buf.getvalue())
+        run("Tagged", (64, 64))
+        self.assertEqual(
+            next(self.root.rglob("Tagged/*.jpg")).read_bytes(), buf.getvalue()
+        )
+
+    def test_stories_first_overlap_and_renames(self):
+        tree = archive.discover(ROOT, self.log.append)
+        self.c.stories = Mock(return_value=[photo(1)])
+        self.c.pages = Mock(return_value=[[photo(1)]])
+        selected = [a for a in select(tree) if a[0] in ("Stories", "Posts", "a/b⭐")]
+        archive.download(
+            ROOT,
+            selected,
+            self.root,
+            self.log.append,
+            tree["_instagram"],
+            sidecars=True,
+        )
+        self.assertEqual(self.c.request.call_count, 1)
+        self.assertEqual(self.c.stories.call_args_list[0].args[0], "57")
+        self.assertEqual(len(list(self.root.rglob("*.jpg"))), 3)
+        self.c.profile.return_value = dict(USER, username="new")
+        archive.download(
+            ROOT,
+            selected,
+            self.root,
+            self.log.append,
+            tree["_instagram"],
+            sidecars=True,
+        )
+        self.assertEqual(len(list(self.root.rglob("*.jpg"))), 3)
+        for path in self.root.rglob("*.json"):
+            self.assertNotIn(CDN, path.read_text(encoding="utf-8"))
+        self.assertNotIn(CDN.encode(), next(self.root.rglob("*.sqlite3")).read_bytes())
+
+    def test_upgrade_explicit_hdr_and_windows_name(self):
+        self.assertEqual(archive.label("CON.pics"), "_CON.pics")
+        item = photo(1)
+        self.c.post = Mock(return_value=item)
+        url = api.WEB + "p/B/"
+        tree = archive.discover(url, self.log.append)
+        for flag in (False, True, False):
+            item["image_versions2"]["candidates"][0]["is_hdr"] = flag
+            archive.download(
+                url, select(tree), self.root, self.log.append, tree["_instagram"]
+            )
+        self.assertEqual(self.c.request.call_count, 2)
+
+    def test_full_single_post_refresh(self):
+        self.c.post = Mock(
+            side_effect=[
+                photo(1),
+                dict(photo(1), media_type=8, carousel_media=[photo(2), photo(3)]),
+            ]
+        )
+        url = api.WEB + "p/B/"
+        tree = archive.discover(url, self.log.append)
+        archive.download(
+            url,
+            select(tree),
+            self.root,
+            self.log.append,
+            tree["_instagram"],
+            quick=False,
+        )
+        self.assertEqual(len(list(self.root.rglob("*.jpg"))), 2)
+
+    def test_expired_refresh(self):
+        self.c.post = Mock(side_effect=[photo(1), photo(1)])
+        self.c.request.side_effect = [api.Expired("Expired"), stream(jpeg())]
+        url = api.WEB + "p/B/"
+        tree = archive.discover(url, self.log.append)
+        archive.download(
+            url, select(tree), self.root, self.log.append, tree["_instagram"]
+        )
+        self.assertEqual(self.c.post.call_count, 2)
+
+    def test_interrupted_scan_incremental_and_full(self):
+        tree = archive.discover(ROOT, self.log.append)
+        albums = [a for a in select(tree) if a[0] == "Posts"]
+
+        def run(quick=True):
+            archive.download(
+                ROOT,
+                albums,
+                self.root,
+                self.log.append,
+                tree["_instagram"],
+                quick=quick,
+            )
+
+        first = [photo(n) for n in range(1, 13)]
+
+        def partial(*args):
+            yield first
+            raise api.Error("Incomplete")
+
+        self.c.pages = partial
+        with self.assertRaises(api.Error):
+            run()
+        self.c.pages = lambda *args: iter([first, [photo(13)]])
+        run()
+        self.assertEqual(self.c.request.call_count, 13)
+        self.c.pages = lambda *args: iter([[photo(14)] + first, [photo(13), photo(15)]])
+        run()
+        self.assertEqual(self.c.request.call_count, 14)
+        run(False)
+        self.assertEqual(self.c.request.call_count, 15)
+
+    def test_public_resume_avoids_detail_requests(self):
+        self.c.viewer = ""
+        self.c.pages = Mock(return_value=[[photo(1)]])
+        self.c.post = Mock(return_value=photo(1))
+        tree = archive.discover(ROOT, self.log.append)
+        albums = [a for a in select(tree) if a[0] == "Posts"]
+        for _ in range(2):
+            archive.download(
+                ROOT, albums, self.root, self.log.append, tree["_instagram"]
+            )
+        self.assertEqual(self.c.post.call_count, 1)
+        next(self.root.rglob("*.jpg")).unlink()
+        archive.download(ROOT, albums, self.root, self.log.append, tree["_instagram"])
+        self.assertEqual(self.c.post.call_count, 2)
+
+    def test_public_plan_refresh(self):
+        self.c.viewer = ""
+
+        def profile(*numbers):
+            return dict(
+                USER,
+                polaris_ordered_timeline_connection=dict(
+                    edges=[dict(node=dict(photo(i), code=str(i))) for i in numbers],
+                    page_info=dict(has_next_page=False),
+                ),
+            )
+
+        self.c.profile.side_effect = [
+            profile(1),
+            profile(2, 1),
+            profile(3, 2, 1),
+            dict(USER, pk="99"),
+        ]
+        self.c.post = Mock(side_effect=lambda code: photo(int(code)))
+        tree = archive.discover(ROOT, self.log.append)
+        plan = tree["_instagram"]
+        self.assertNotIn(api.TIMELINE, plan["user"])
+        albums = [a for a in select(tree) if a[0] == "Posts"]
+        for quick, count in [(True, 2), (False, 3)]:
+            archive.download(
+                ROOT, albums, self.root, self.log.append, plan, quick=quick
+            )
+            self.assertEqual(len(list(self.root.rglob("*.jpg"))), count)
+        with self.assertRaisesRegex(api.Error, "identity changed"):
+            archive.download(ROOT, albums, self.root, self.log.append, plan)
+
+    def test_partial_highlight_isolation(self):
+        for exc in (api.Error("Access denied"), api.Intervention("Rate limit")):
+            self.c.api.side_effect = [
+                dict(
+                    tray=[dict(id="highlight:11")], more_available=True, next_max_id="x"
+                ),
+                exc,
+            ]
+            tree = archive.discover(ROOT, self.log.append)
+            self.assertTrue(tree["incomplete"])
+            self.assertEqual(len(tree["children"][0]["albums"]), 1)
+            albums = [a for a in select(tree) if a[0] == "Stories"]
+            self.c.stories = Mock(return_value=[])
+            if isinstance(exc, api.Intervention):
+                with self.assertRaises(api.Intervention):
+                    archive.download(
+                        ROOT, albums, self.root, self.log.append, tree["_instagram"]
+                    )
+                self.c.stories.assert_not_called()
+            else:
+                archive.download(
+                    ROOT, albums, self.root, self.log.append, tree["_instagram"]
+                )
+                self.c.stories.assert_called_once()
+
+    def test_highlight_pages(self):
+        self.c.api.side_effect = [
+            dict(
+                tray=[{"id": "highlight:11", "title": "A"}],
+                more_available=True,
+                next_max_id="x",
+            ),
+            dict(tray=[{"id": "highlight:12", "title": "B"}]),
+        ]
+        tree = archive.discover(ROOT, self.log.append)
+        self.assertEqual(len(tree["children"][0]["albums"]), 2)
+
+    def test_account_and_url_change(self):
+        tree = archive.discover(ROOT, self.log.append)
+        with self.assertRaises(api.Error):
+            archive.download(
+                ROOT + "posts/", select(tree), self.root, print, tree["_instagram"]
+            )
+        self.c.scope = "different"
+        with self.assertRaisesRegex(api.Error, "account"):
+            archive.download(ROOT, select(tree), self.root, print, tree["_instagram"])
+
+    def test_old_quality_migration(self):
+        with closing(sqlite3.connect(self.root / ".instagram.sqlite3")) as db:
+            db.executescript(
+                "create table quality(path text,rank text); insert into quality values('img.jpg','[true,true,90000,0]'); pragma user_version=2;"
+            )
+        with closing(archive.database(self.root)) as db:
+            self.assertEqual(
+                db.execute("select count(*) from verified").fetchone()[0], 0
+            )
+            self.assertIsNone(
+                db.execute(
+                    "select name from sqlite_master where name='quality'"
+                ).fetchone()
+            )
+
+    def test_schema(self):
+        with closing(sqlite3.connect(self.root / ".instagram.sqlite3")) as db:
+            db.execute("pragma user_version=1")
+        with closing(archive.database(self.root)) as db:
+            self.assertEqual(db.execute("pragma user_version").fetchone()[0], 3)
+            db.execute("pragma user_version=999")
+        with self.assertRaises(api.Error):
+            archive.database(self.root)
+
+
+@unittest.skipUnless(
+    os.environ.get("DISPLAY") or os.name == "nt", "requires Tk display"
+)
+class Interface(unittest.TestCase):
+    def test_album_selection(self):
+        app = gr.GalleryRipperApp()
+        self.addCleanup(app.destroy)
+        app.url_var.set(ROOT)
+        self.assertEqual(app.instagram_source(ROOT), "")
+        with patch.object(
+            api.Client,
+            "profile",
+            return_value=dict(
+                USER,
+                lox_highlights_connection=dict(
+                    edges=[{"node": {"id": "11", "title": "Travel"}}]
+                ),
+            ),
+        ):
+            tree = archive.discover(ROOT, lambda _: None)
+        app.insert_tree_root_safe(tree)
+        app.select_all_leaf_albums()
+        self.assertEqual(len(app.selected_album_urls), 6)

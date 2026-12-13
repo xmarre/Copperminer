@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Archive accessible Instagram profiles, posts, carousels, Reels, stories, highlights, tagged media and profile pictures from the gallery tree.
+- Choose public access, dedicated browser sign-in, browser cookie import or a Netscape cookie file. Session checks stop downloads when Instagram requires user action.
+- Reuse indexed media across collections, prioritize active stories, refresh expired media links and optionally save JSON sidecars.
+- Preserve image bytes and use FFmpeg stream copy for separate video and audio tracks. Windows setup includes an FFmpeg fallback.
+
 ## 0.4.10 — 2026-12-01
 
 ### Added
