@@ -5591,12 +5591,11 @@ class GalleryRipperApp(tb.Window):
             "1. Open chrome://extensions and enable Developer mode.\n"
             "2. Choose Load unpacked and select the browser_extension folder.\n"
             "The folder path has been copied to your clipboard:\n" + folder + "\n\n"
-            "3. Open the exact target in your signed-in Instagram tab.\n"
-            "4. Start Discover Galleries, then click the Copperminer extension.\n"
-            "5. Select the Instagram tab and paste the connection code from the log.\n"
-            "6. Click Start capture, reload the target and browse its media normally.\n"
-            "7. Click Finish capture in the extension. Select the captured albums to download.\n\n"
-            "Keep both tabs open. Chrome displays a debugging notice during capture."
+            "3. Open any signed-in Instagram tab. This tab will be used for downloads.\n"
+            "4. Start Discover Galleries, then open the Copperminer extension.\n"
+            "5. Select the tab, enable automatic navigation and paste the connection code.\n"
+            "6. Keep both tabs open. Enter subsequent profile URLs in Copperminer.\n\n"
+            "Chrome displays a debugging notice during capture. No per-profile confirmation is required."
         )
 
     def instagram_source(self, url):

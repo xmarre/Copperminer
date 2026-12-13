@@ -82,6 +82,12 @@ def discover_capture(c, url, kind, value, detail):
         plan["albums"][album] = (category, key, labels[handle])
         plan["captured"][handle] = list(items.values())
         tree["albums"].append(dict(name=labels[handle] + " (" + str(len(items)) + " captured)", url=album))
+    coverage = snapshot.get("coverage", {})
+    if isinstance(coverage, dict):
+        for handle, status in coverage.items():
+            if isinstance(handle, str) and re.fullmatch(r"(?:Posts|Reels|Tagged|Stories|Highlights):[0-9]*", handle) and status in (
+                    "visible-end", "page-observed", "no-main", "network-busy", "step-limit"):
+                c.log(f"Browser scan {handle.rstrip(':')}: {status}.")
     c.log(f"Captured {sum(len(x) for x in collections.values())} entries in {len(collections)} albums. "
           "Only media delivered during this browsing session is included.")
     return tree

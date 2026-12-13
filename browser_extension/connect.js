@@ -270,6 +270,7 @@ async function pump(c) {
 
 function controls() {
   $("tab").disabled = !!connection;
+  $("automatic").disabled = !!connection;
   $("refresh").disabled = !!connection;
   $("code").disabled = !!connection;
   $("connect").disabled = !!connection || !$("tab").options.length;
@@ -288,9 +289,9 @@ $("form").addEventListener("submit", async event => {
   }
   $("connect").disabled = true;
   $("code").value = "";
-  const c = {base: "http://127.0.0.1:" + Number(match[1]), token: match[2], tab};
+  const c = {base: "http://127.0.0.1:" + Number(match[1]), token: match[2], tab, automatic: $("automatic").checked};
   try {
-    const paired = await local(c, "/pair", {protocol: 4});
+    const paired = await local(c, "/pair", {protocol: 5});
     c.token = paired.token;
     if (typeof c.token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(c.token)) throw new Error();
     connection = c;
@@ -332,14 +333,16 @@ function renderCapture(s) {
   if (!s) return;
   const messages = {
     ready: "Ready to capture " + s.kind + " " + s.value + ". Click Start capture.",
-    recording: "Recording. Reload the target page and browse its media. Captured entries: " + s.records.size,
+    recording: (s.automatic ? "Automatic capture running. " : "Recording. Browse the target. ") + "Captured entries: " + s.records.size,
     finishing: "Finishing capture...",
     finished: "Captured " + s.records.size + " entries. Select albums in Copperminer.",
     failed: "Capture stopped. " + (s.reason || "Reconnect and start again."),
   };
   $("captureStatus").textContent = messages[s.state];
-  $("startCapture").disabled = s.state !== "ready" || s.starting;
-  $("finishCapture").disabled = s.state !== "recording";
+  $("startCapture").hidden = s.automatic;
+  $("finishCapture").hidden = s.automatic;
+  $("startCapture").disabled = s.state !== "ready" || s.starting || s.automatic;
+  $("finishCapture").disabled = s.state !== "recording" || s.automatic;
   $("cancelCapture").disabled = !["ready", "recording", "finishing"].includes(s.state);
 }
 
@@ -358,10 +361,11 @@ async function captureCommand(c, request) {
       const identity = await currentCaptureIdentity(c);
       if (!identity || identity.viewer !== request.viewer) return {error: "account"};
       const s = new BrowserCapture(c, request, currentCaptureIdentity, renderCapture);
-      if (!(await s.inScope())) return captureResult({state: "failed", reason: "scope"});
+      if (!s.automatic && !(await s.inScope())) return captureResult({state: "failed", reason: "scope"});
       c.capture = s;
       renderCapture(s);
-      return captureResult({state: "ready"});
+      if (s.automatic) void s.start();
+      return captureResult({state: "ready", automatic: s.automatic});
     }
     const s = c.capture;
     if (!s || s.viewer !== request.viewer) return {error: "account"};

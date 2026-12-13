@@ -544,7 +544,7 @@ class Client:
         return result
 
     def capture(self, kind, value, detail):
-        """Wait for an explicitly started and finished browser capture."""
+        """Wait for browser capture using the connection's navigation consent."""
         if not self.capture_mode or not self.viewer:
             raise Error("Browser capture requires an identified Chrome account.")
         if kind not in ("Profile", "Post", "Stories", "Highlights"):
@@ -565,8 +565,12 @@ class Client:
             result = command("capture/prepare", {"kind": kind, "value": value, "detail": detail})
             if result.get("state") != "ready":
                 raise Intervention("Select the exact target in Chrome before starting capture.")
-            self.log("In the Copperminer extension, click Start capture. Reload the target page "
-                     "and browse the media normally. Click Finish capture when ready.")
+            automatic = result.get("automatic") is True
+            if automatic:
+                self.log("Automatic browser capture started. Keep the connected Chrome tab open.")
+            else:
+                self.log("Manual capture: click Start capture, browse the target, then Finish capture. "
+                         "Enable automatic navigation when connecting to avoid these steps.")
             deadline = time.monotonic() + 900
             state = "ready"
             while time.monotonic() < deadline:
@@ -590,7 +594,8 @@ class Client:
                         "account": "Chrome account identity changed or could not be verified.",
                         "limit": "Capture reached its memory limit. Capture a smaller batch.",
                         "debugger": "Chrome could not keep the capture connection. Close DevTools for that tab and reconnect.",
-                        "empty": "No supported media metadata was captured. Reload the target and browse its media.",
+                        "empty": "No supported media metadata was captured from the target.",
+                        "navigation": "Instagram did not finish loading the requested page. Check the selected tab.",
                         "cancelled": "Browser capture cancelled.",
                         "rejected": "Instagram rejected a metadata request during capture. Capture stopped; resolve access or rate-limit requirements in Chrome.",
                     }
@@ -598,7 +603,8 @@ class Client:
                 if new_state not in ("ready", "recording", "finishing"):
                     raise Error("Invalid browser capture state.")
                 if new_state != state and new_state == "recording":
-                    self.log("Browser capture running. Browse the target in Chrome; finish in the extension.")
+                    self.log("Browser capture running." if automatic else
+                             "Browser capture running. Browse the target in Chrome; finish in the extension.")
                 state = new_state
                 if self.stop is not None:
                     self.stop.wait(0.7)
