@@ -412,7 +412,7 @@ def video_measurements(path):
                 fps=fps(dict(fps=stream.get("avg_frame_rate"))) or None,
                 hdr=None if transfer in (None, "unknown", "unspecified")
                 else transfer in ("smpte2084", "arib-std-b67"),
-                bitrate=bitrate(stream | {"bitrate": stream.get("bit_rate")}) or None,
+                bitrate=bitrate({"bitrate": stream.get("bit_rate")}) or None,
             )
         except (OSError, ValueError, subprocess.SubprocessError, KeyError, IndexError):
             pass
@@ -519,10 +519,11 @@ def incomplete_video(info):
     )
 
 
-def file_digest(path):
+def file_digest(path, stop=None):
     with path.open("rb") as source:
         digest = sha256()
         while block := source.read(1024 * 1024):
+            check(stop)
             digest.update(block)
     return digest.hexdigest()
 
@@ -533,7 +534,7 @@ def belongs(path, base):
     )
 
 
-def destination(base, ext, source, info):
+def destination(base, ext, source, info, stop=None):
     """Keep incomparable representations and audio recovery beside the original."""
     dest = base.with_suffix(ext)
     if not dest.exists() or dest.samefile(source):
@@ -549,13 +550,13 @@ def destination(base, ext, source, info):
         return dest
     if comparison == 0 and info.get("audio") and not previous.get("audio"):
         return dest
-    digest = file_digest(source)
-    if file_digest(dest) == digest:
+    digest = file_digest(source, stop)
+    if file_digest(dest, stop) == digest:
         return dest
     variant = base.with_name(base.name + "_variant_" + digest[:16]).with_suffix(ext)
     if os.name == "nt" and len(str(variant)) > 259:
         raise Error("Select a shorter Instagram output path for media variants.")
-    if variant.exists() and file_digest(variant) != digest:
+    if variant.exists() and file_digest(variant, stop) != digest:
         raise Error("Instagram variant filename collision. Existing file retained.")
     return variant
 
@@ -653,7 +654,7 @@ def transfer(client, item, base, minimum, *, verified=None, previous=None):
                     )
                 if previous.get("audio") and not info.get("audio"):
                     raise Error("Replacement would lose audio. Existing file retained.")
-            dest = destination(base, ext, path, info)
+            dest = destination(base, ext, path, info, client.stop)
             if dest != base.with_suffix(ext):
                 client.log("Keeping an additional Instagram representation.")
             verified.update(info)

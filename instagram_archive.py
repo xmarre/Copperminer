@@ -375,6 +375,16 @@ class Archive:
             ),
             default=(None, None),
         )
+        if best[0]:
+            # Only compare bitrate between otherwise equivalent video
+            # representations of the same codec, and never lose audio.
+            for pair in matches:
+                if (
+                    measured_rank(pair[1]) == measured_rank(best[1])
+                    and bool(pair[1].get("audio")) == bool(best[1].get("audio"))
+                    and compare_quality(pair[1], best[1]) == 1
+                ):
+                    best = pair
         if row and best[0]:
             # A previously attempted representation can be incomparable with
             # the canonical file. Reuse it instead of repeatedly downloading it.
@@ -410,7 +420,7 @@ class Archive:
                 return
             verified = previous
             dest = existing if belongs(existing, base) else destination(
-                base, existing.suffix, existing, previous
+                base, existing.suffix, existing, previous, self.c.stop
             )
             if dest != existing and (not dest.exists() or not dest.samefile(existing)):
                 # A higher quality copy may have superseded this album's link.

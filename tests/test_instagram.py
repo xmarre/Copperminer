@@ -619,6 +619,48 @@ class Storage(unittest.TestCase):
         self.assertIsNone(media.compare_quality(dict(old, codec="hevc"), old))
         self.assertIsNone(media.compare_quality(dict(old, bitrate=None), old))
 
+    @unittest.skipUnless(media.ffmpeg(), "requires FFmpeg")
+    def test_verified_downgrade_and_unknown_variant(self):
+        # Distinct real MP4 files, with deterministic metadata for the bitrate
+        # comparison. Do not rely on encoder rate-control behavior.
+        sources = []
+        for name, color in [("old", "red"), ("new", "blue")]:
+            path = self.root / (name + ".mp4")
+            subprocess.run(
+                [media.ffmpeg(), "-v", "error", "-f", "lavfi", "-i",
+                 f"color=c={color}:size=64x48:rate=30:duration=1",
+                 "-c:v", "mpeg4", str(path)], check=True,
+            )
+            sources.append(path.read_bytes())
+        old, new = sources
+        item = dict(media_type=2, video_versions=[
+            dict(url=CDN + "old", width=64, height=48, codecs="mpeg4", bitrate=5000000)
+        ])
+        self.c.request.side_effect = lambda *a, **kw: stream(old)
+        facts = {}
+        old_facts = dict(width=64, height=48, fps=30, hdr=False,
+                         codec="mpeg4", bitrate=5000000)
+        with patch.object(media, "video_measurements", return_value=old_facts):
+            canonical = media.transfer(self.c, item, self.base, (0, 0), verified=facts)
+        item["video_versions"][0].update(url=CDN + "new", bitrate=8000000)
+        row, _ = media.choose(item)
+        self.assertTrue(media.needs_upgrade(row, facts))
+        self.c.request.side_effect = lambda *a, **kw: stream(new)
+        with patch.object(media, "video_measurements",
+                          return_value=dict(old_facts, bitrate=2000000)):
+            with self.assertRaisesRegex(api.Error, "lose verified quality"):
+                media.transfer(self.c, item, self.base, (0, 0),
+                               verified={}, previous=facts)
+        self.assertEqual(canonical.read_bytes(), old)
+        # Without either inspector, even the same advertised upgrade cannot
+        # overwrite the known-good local file.
+        with patch.object(media, "video_measurements", return_value={}):
+            alternate = media.transfer(self.c, item, self.base, (0, 0),
+                                       verified={}, previous=facts)
+        self.assertNotEqual(alternate, canonical)
+        self.assertEqual(alternate.read_bytes(), new)
+        self.assertEqual(canonical.read_bytes(), old)
+
     def test_reuse_filter_and_actual_quality(self):
         tree = archive.discover(ROOT, self.log.append)
         item = photo(1)

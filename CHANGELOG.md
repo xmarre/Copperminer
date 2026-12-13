@@ -8,6 +8,7 @@
 - Choose public access, dedicated browser sign-in, browser cookie import or a Netscape cookie file. Session checks stop downloads when Instagram requires user action.
 - Reuse indexed media across collections, prioritize active stories, refresh expired media links and optionally save JSON sidecars.
 - Preserve image bytes and use FFmpeg stream copy for separate video and audio tracks. Windows setup includes an FFmpeg fallback.
+- Inspect video quality with ffprobe or PyAV. Retain incomparable representations and complete audio variants without overwriting higher-quality archived media.
 
 ## 0.4.10 — 2026-12-01
 
