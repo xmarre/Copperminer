@@ -626,6 +626,16 @@ class Client:
                 else:
                     time.sleep(0.7)
             raise Intervention("Browser capture timed out. Start a new discovery.")
+        except PacingCancelled:
+            try:
+                status, _, data, is_json = self.bridge.request(
+                    "capture/cancel", False, {}, None, self.viewer
+                )
+                retain_connection = (status == 200 and is_json and isinstance(data, dict)
+                                     and data.get("state") == "cancelled")
+            except instagram_bridge.BridgeError:
+                pass
+            raise
         finally:
             if not retain_connection:
                 # The extension detaches when its next local poll fails.

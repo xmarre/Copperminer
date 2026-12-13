@@ -17,7 +17,7 @@ from request_pacing import PacingCancelled
 MAX_BODY = 24 * 1024 * 1024
 PAIR_TIMEOUT = 300
 REQUEST_TIMEOUT = 40
-PROTOCOL = 5
+PROTOCOL = 6
 SOURCE = "existing chrome session"
 CAPTURE_SOURCE = "browser capture"
 ORIGIN = re.compile(r"chrome-extension://[a-p]{32}\Z")
@@ -40,7 +40,7 @@ def check(stop):
 
 def allowed(path, post):
     return path == "clips/user/" if post else (
-        path in ("document/identity", "document/profile", "capture/prepare", "capture/status")
+        path in ("document/identity", "document/profile", "capture/prepare", "capture/status", "capture/cancel")
         or bool(GET_PATH.fullmatch(path))
     )
 
@@ -159,7 +159,8 @@ class Bridge:
             deadline = time.monotonic() + REQUEST_TIMEOUT
             try:
                 while self.result is None:
-                    check(stop)
+                    if path not in ("capture/prepare", "capture/status", "capture/cancel"):
+                        check(stop)
                     if self.closed or not self.session or time.monotonic() >= deadline:
                         raise BridgeError("Browser connection lost or timed out. Discover again.")
                     self.condition.wait(0.2)

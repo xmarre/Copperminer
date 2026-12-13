@@ -236,7 +236,7 @@ async function execute(c, request) {
       return captureResult({source: "document", viewer: c.viewer});
     } catch { return {error: "tab"}; }
   }
-  if (request.path === "capture/prepare" || request.path === "capture/status") {
+  if (["capture/prepare", "capture/status", "capture/cancel"].includes(request.path)) {
     return captureCommand(c, request);
   }
   try {
@@ -253,7 +253,7 @@ async function execute(c, request) {
 }
 
 async function pump(c) {
-  while (connection === c) {
+  while (connection === c && !c.closed) {
     try {
       const {request} = await local(c, "/poll", {});
       if (request) {
@@ -272,6 +272,7 @@ async function pump(c) {
       }
     } catch {
       if (connection === c) {
+        c.closed = true;
         connection = null;
         await disposeCapture(c);
         status("Connection ended. Start discovery again in Copperminer and enter the new code.");
@@ -306,7 +307,7 @@ $("form").addEventListener("submit", async event => {
   $("code").value = "";
   const c = {base: "http://127.0.0.1:" + Number(match[1]), token: match[2], tab, automatic: $("automatic").checked};
   try {
-    const paired = await local(c, "/pair", {protocol: 5});
+    const paired = await local(c, "/pair", {protocol: 6});
     c.token = paired.token;
     if (typeof c.token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(c.token)) throw new Error();
     connection = c;
@@ -321,10 +322,12 @@ $("form").addEventListener("submit", async event => {
 $("disconnect").addEventListener("click", async () => {
   const c = connection;
   if (!c) return;
+  c.closed = true;
   connection = null;
-  controls();
-  await disposeCapture(c);
+  $("connect").disabled = true;
   try { await local(c, "/disconnect", {}); } catch {}
+  await disposeCapture(c);
+  controls();
   status("Disconnected. Start a new discovery to connect again.");
 });
 refreshTabs().catch(() => status("Cannot list Instagram tabs."));
@@ -373,13 +376,21 @@ async function disposeCapture(c) {
 
 async function captureCommand(c, request) {
   try {
+    if (c.closed || connection !== c) return {error: "tab"};
+    if (request.path === "capture/cancel") {
+      await disposeCapture(c);
+      return captureResult({state: "cancelled"});
+    }
     if (request.path === "capture/prepare") {
       await disposeCapture(c);
+      if (c.closed || connection !== c) return {error: "tab"};
       const identity = await currentCaptureIdentity(c, request.viewer);
+      if (c.closed || connection !== c) return {error: "tab"};
       if (!identity || identity.viewer !== request.viewer ||
           (c.automatic && c.viewer !== request.viewer)) return {error: "account"};
       const s = new BrowserCapture(c, request, currentCaptureIdentity, renderCapture);
       if (!s.automatic && !(await s.inScope())) return captureResult({state: "failed", reason: "scope"});
+      if (c.closed || connection !== c) return {error: "tab"};
       c.capture = s;
       renderCapture(s);
       if (s.automatic) void s.start();

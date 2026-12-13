@@ -242,7 +242,7 @@ function collectCapture(root, scope, route, accept, stats) {
       }
       const isStory = media.product_type === "story" || !!reel;
       if (category === "Stories" || category === "Highlights") {
-        if (!isStory) continue;
+        if (!isStory || (category === "Stories" && reel?.highlight)) continue;
         if (scope.kind === "Stories" && scope.detail && media.pk !== scope.detail) continue;
       } else {
         if (isStory) continue;
@@ -267,6 +267,48 @@ function collectCapture(root, scope, route, accept, stats) {
   }
 }
 
+
+function captureRestriction(root) {
+  if (!root || typeof root !== "object") return false;
+  const envelopes = Array.isArray(root) ? root : [root];
+  for (const value of envelopes) {
+    if (!value || typeof value !== "object") continue;
+    const errors = Array.isArray(value.errors) ? value.errors : [];
+    const candidates = [value, ...errors];
+    for (const e of candidates) {
+      if (!e || typeof e !== "object") continue;
+      const fields = [e.message, e.error_type, e.code, e.extensions?.code,
+        e.extensions?.error_type, e.extensions?.message];
+      const message = fields.filter(x => typeof x === "string").join(" ").toLowerCase();
+      if (e.challenge || e.challenge_url || e.checkpoint_url || e.two_factor_required ||
+          /login_required|login required|sign.in required|challenge_required|checkpoint|two.factor|consent_required|feedback_required|rate.limit|please wait|try again later|not authorized|access denied|private account|private profile|authentication_required|unauthenticated|forbidden/.test(message))
+        return true;
+    }
+  }
+  return false;
+}
+
+// Only recognized first-party collection envelopes can establish pagination.
+// Nested comments, recommendations and unrelated cursors are not evidence.
+function capturePagination(root, route) {
+  if (!root || typeof root !== "object") return null;
+  const data = root.data;
+  if (!data || typeof data !== "object") return null;
+  const patterns = {
+    Posts: /(?:feed__user_timeline|user_timeline|edge_owner_to_timeline_media|^timeline$)/i,
+    Reels: /(?:clips.*(?:user|connection)|^clips$)/i,
+    Tagged: /(?:usertags|tagged.*(?:media|connection)|^tagged$)/i,
+  };
+  const pattern = patterns[route.category];
+  if (!pattern) return null;
+  const states = [];
+  for (const [key, value] of Object.entries(data)) {
+    if (pattern.test(key) && typeof value?.page_info?.has_next_page === "boolean")
+      states.push(value.page_info.has_next_page);
+  }
+  return states.length === 1 ? states[0] : null;
+}
+
 function captureParse(text) {
   if (typeof text !== "string" || text.length > CAPTURE_MAX_BODY) return [];
   const clean = text.trim().replace(/^for\s*\(\s*;\s*;\s*\)\s*;\s*/, "");
@@ -284,7 +326,17 @@ function mergeCaptureMedia(old, fresh) {
   if (old.media_type !== fresh.media_type || old.user.pk !== fresh.user.pk) return old;
   const out = {...old, ...fresh};
   function candidates(a, b) {
-    return [...new Map([...(a || []), ...(b || [])].map(v => [v.url, v])).values()].slice(0, 128);
+    const values = new Map();
+    for (const row of [...(a || []), ...(b || [])]) {
+      const prior = values.get(row.url) || {};
+      const merged = {...prior, ...row};
+      for (const key of ["is_hdr", "is_hdr_video", "has_gain_map", "has_audio"])
+        if (prior[key] === true || row[key] === true) merged[key] = true;
+      for (const key of ["width", "height"])
+        if (prior[key] > (row[key] || 0)) merged[key] = prior[key];
+      values.set(row.url, merged);
+    }
+    return [...values.values()].slice(0, 128);
   }
   if (old.media_type === 8) {
     if (old.carousel_media.length !== fresh.carousel_media.length ||
@@ -320,6 +372,8 @@ class BrowserCapture {
     this.records = new Map();
     this.stats = {responses: 0, bodies: 0, roots: 0, candidates: 0, normalized: 0, bootstrap: 0};
     this.pending = new Map();
+    this.inflight = new Map();
+    this.pagination = new Map();
     this.tasks = new Set();
     this.user = null;
     this.bytes = 0;
@@ -360,7 +414,7 @@ class BrowserCapture {
   }
 
   async start() {
-    if (this.state !== "ready" || this.starting || this.closed) return;
+    if (this.state !== "ready" || this.starting || this.closed || this.c.closed) return;
     this.starting = true;
     this.render(this);
     try {
@@ -368,7 +422,7 @@ class BrowserCapture {
         const initial = await this.identity(this.c, this.viewer);
         if (!initial || initial.viewer !== this.viewer) throw new Error("account");
       } else if (!(await this.verify())) throw new Error("account");
-      if (this.closed || this.state !== "ready") return;
+      if (this.closed || this.c.closed || this.state !== "ready") return;
       chrome.debugger.onEvent.addListener(this.event);
       chrome.debugger.onDetach.addListener(this.detached);
       this.port = chrome.runtime.connect({name: "copperminer-capture"});
@@ -393,7 +447,7 @@ class BrowserCapture {
       });
       await this.attachPromise;
       this.attached = true;
-      if (this.closed || this.state !== "ready") { await this.detach(); return; }
+      if (this.closed || this.c.closed || this.state !== "ready") { await this.detach(); return; }
       await chrome.debugger.sendCommand(this.target, "Page.enable");
       const tree = await chrome.debugger.sendCommand(this.target, "Page.getFrameTree");
       this.frame = tree.frameTree.frame.id;
@@ -404,7 +458,7 @@ class BrowserCapture {
         maxTotalBufferSize: 24 * 1024 * 1024,
         maxResourceBufferSize: CAPTURE_MAX_BODY,
       });
-      if (this.closed || this.state !== "ready") { await this.detach(); return; }
+      if (this.closed || this.c.closed || this.state !== "ready") { await this.detach(); return; }
       this.state = "recording";
       this.render(this);
       if (this.automatic) void this.runAutomatic();
@@ -421,6 +475,10 @@ class BrowserCapture {
     if (method === "Page.frameNavigated" && !p.frame.parentId) {
       this.generation++;
       this.pending.clear();
+      // Requests for the new loader may precede frameNavigated. Keep
+      // those entries, and discard only retired loaders.
+      for (const [id, request] of this.inflight)
+        if (request.loader !== p.frame.loaderId) this.inflight.delete(id);
       this.frame = p.frame.id;
       this.loader = p.frame.loaderId;
       this.route = captureRoute(this, p.frame.url);
@@ -428,10 +486,17 @@ class BrowserCapture {
     } else if (method === "Page.navigatedWithinDocument" && p.frameId === this.frame) {
       this.generation++;
       this.pending.clear();
+      this.inflight.clear();
       this.route = captureRoute(this, p.url);
       if (!this.route) void this.fail("scope");
     } else if (this.state !== "recording") {
       return;
+    } else if (method === "Network.requestWillBeSent") {
+      if (p.frameId === this.frame && ["XHR", "Fetch"].includes(p.type) &&
+          captureMetadataURL(p.request?.url)) {
+        if (this.inflight.size >= 256) { void this.fail("limit"); return; }
+        this.inflight.set(p.requestId, {loader: p.loaderId});
+      }
     } else if (method === "Network.responseReceived") {
       const r = p.response;
       // A refused document navigation is also an access rejection, not an
@@ -451,7 +516,9 @@ class BrowserCapture {
       this.pending.set(p.requestId, {generation: this.generation, route: {...this.route}});
     } else if (method === "Network.loadingFailed") {
       this.pending.delete(p.requestId);
+      this.inflight.delete(p.requestId);
     } else if (method === "Network.loadingFinished") {
+      this.inflight.delete(p.requestId);
       const record = this.pending.get(p.requestId);
       this.pending.delete(p.requestId);
       if (!record || record.generation !== this.generation ||
@@ -495,7 +562,11 @@ class BrowserCapture {
       this.stats.bodies++;
       for (const root of captureParse(text)) {
         this.stats.roots++;
+        if (captureRestriction(root)) { await this.fail("rejected"); return; }
         if (root?.status === "fail" || (Array.isArray(root?.errors) && root.errors.length)) continue;
+        const next = capturePagination(root, record.route);
+        if (next !== null)
+          this.pagination.set(record.route.category + ":" + record.route.key, next);
         collectCapture(root, this, record.route, record => this.accept(record), this.stats);
       }
       this.render(this);
@@ -528,7 +599,7 @@ class BrowserCapture {
 
 
   active() {
-    return !this.closed && this.state === "recording";
+    return !this.closed && !this.c.closed && this.state === "recording";
   }
 
   async delay(ms) {
@@ -576,6 +647,8 @@ class BrowserCapture {
     const previous = this.generation;
     this.route = null;
     this.pending.clear();
+    this.inflight.clear();
+    this.pagination.delete(expected.category + ":" + expected.key);
     // Keep the browsing tab visible so the site's normal layout and
     // lazy-loaded collections can run. This does not change window focus.
     await chrome.tabs.update(this.target.tabId, {url, active: true});
@@ -623,7 +696,7 @@ class BrowserCapture {
     let last = this.stats.responses;
     let quiet = Date.now();
     while (this.active() && Date.now() < deadline) {
-      if (this.stats.responses !== last || this.pending.size || this.tasks.size) {
+      if (this.stats.responses !== last || this.inflight.size || this.pending.size || this.tasks.size) {
         last = this.stats.responses;
         quiet = Date.now();
       }
@@ -663,7 +736,9 @@ class BrowserCapture {
       signature = now;
       this.render(this);
       if (!scrolling || stable >= 3) {
-        this.coverage[key] = scrolling ? "visible-end" : "page-observed";
+        this.coverage[key] = scrolling ?
+          (this.pagination.get(key) === true ? "pagination-stalled" :
+            this.pagination.get(key) === false ? "pagination-end" : "visible-end") : "page-observed";
         return [...links];
       }
       if (!await this.delay(1000)) return [...links];
@@ -766,6 +841,7 @@ class BrowserCapture {
     chrome.debugger.onEvent.removeListener(this.event);
     chrome.debugger.onDetach.removeListener(this.detached);
     this.pending.clear();
+    this.inflight.clear();
     this.attached = false;
     const port = this.port;
     this.port = null;
