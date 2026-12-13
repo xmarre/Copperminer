@@ -102,7 +102,7 @@ def discover_capture(c, url, kind, value, detail):
     if isinstance(coverage, dict):
         for handle, status in coverage.items():
             if isinstance(handle, str) and re.fullmatch(r"(?:Posts|Reels|Tagged|Stories|Highlights):[0-9]*", handle) and status in (
-                    "visible-end", "pagination-end", "pagination-stalled", "page-observed", "no-main", "network-busy", "step-limit", "memory-limit", "time-limit", "unavailable", "access-limited"):
+                    "visible-end", "pagination-end", "pagination-stalled", "page-observed", "no-main", "network-busy", "scroll-stalled", "memory-limit", "time-limit", "unavailable", "access-limited"):
                 c.log(f"Browser scan {handle.rstrip(':')}: {status}.")
     if snapshot.get("stopReason") in ("memory-limit", "time-limit", "scope", "navigation", "unavailable"):
         c.log("Browser scan stopped before all collections were acquired. Retaining verified entries.")
@@ -144,7 +144,7 @@ def refresh_captured(c, plan, category, key, post):
             if pk(fresh) != pk(post):
                 raise Error("Profile picture changed. Discover again.")
             return fresh
-        records = index.records() if isinstance(index, CaptureIndex) else result.get("records", [])
+        records = index.records() if isinstance(index, CaptureIndex) else iter(result.get("records", []))
         for record in records:
             fresh = record.get("item")
             if not isinstance(fresh, dict) or pk(fresh) != pk(post):
@@ -166,4 +166,6 @@ def refresh_captured(c, plan, category, key, post):
         raise Unavailable("No matching media representation on the detail page.")
     finally:
         if isinstance(index, CaptureIndex):
+            if "records" in locals():
+                records.close()
             index.close()

@@ -401,6 +401,8 @@ async function captureCommand(c, request) {
     }
     const s = c.capture;
     if (!s || s.viewer !== request.viewer) return {error: "account"};
+    const indexed = Number(request.params?.indexed || 0);
+    if (Number.isSafeInteger(indexed) && indexed >= s.uniqueCount) s.uniqueCount = indexed;
     if (s.state === "finished") {
       if (!s.snapshot) return {error: "tab"};
       const result = s.snapshot;

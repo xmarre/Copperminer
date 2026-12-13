@@ -77,6 +77,7 @@ class CaptureIndex(Mapping):
         self.temp.cleanup()
 
     def add(self, records):
+        inserted = 0
         with closing(sqlite3.connect(self.path)) as db, db:
             for record in records:
                 if not isinstance(record, dict) or not isinstance(record.get("item"), dict):
@@ -99,6 +100,8 @@ class CaptureIndex(Mapping):
                 else:
                     db.execute("insert into media values(?,?,?)",
                                (handle, pid, json.dumps(record, ensure_ascii=False)))
+                    inserted += 1
+        return inserted
 
     def records(self):
         with closing(sqlite3.connect(self.path)) as db:

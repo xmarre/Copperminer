@@ -574,20 +574,30 @@ class Client:
             else:
                 self.log("Manual capture: click Start capture, browse the target, then Finish capture. "
                          "Enable automatic navigation when connecting to avoid these steps.")
-            deadline = time.monotonic() + 900
+            # No total-history size/time cap. Require real progress, not
+            # merely recurring responses. A manual capture has its own
+            # explicit bounded consent interval.
+            deadline = time.monotonic() + (180 if automatic else 900)
+            indexed = 0
+            last_category = ""
             state = "ready"
             progress = None
             last_report = 0.0
             while time.monotonic() < deadline:
                 check(self.stop)
-                result = command("capture/status", {})
+                result = command("capture/status", {"indexed": indexed})
                 new_state = result.get("state")
                 if new_state in ("recording", "finishing", "finished"):
                     records = result.get("records", [])
                     if (not isinstance(records, list) or len(records) > 5000 or
                             (records and result.get("viewer") != self.viewer)):
                         raise Error("Invalid browser capture batch.")
-                    index.add(records)
+                    inserted = index.add(records)
+                    indexed += inserted
+                    category = result.get("category", "")
+                    if automatic and (inserted or category != last_category or new_state != state):
+                        deadline = time.monotonic() + 180
+                        last_category = category
                 if new_state in ("finished", "failed"):
                     stats = result.get("stats")
                     fields = ("responses", "bodies", "roots", "bootstrap", "candidates", "normalized")
