@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.13 — 2026-12-13
+
+### Fixed
+
+- Identify the signed-in viewer from corroborated account metadata in the loaded Instagram document instead of requiring the legacy account-validation endpoint. Stop on missing or conflicting identity and on rejected metadata requests.
+- Report the failed Instagram browser operation and observed HTTP status without logging request parameters or response contents. Distinguish an opaque redirect from an actual HTTP 401, and report browser transport failures separately from authentication requirements.
+- Detect incompatible installed browser extension versions during pairing and provide an explicit reload instruction.
+
+### Validation and limitations
+
+- Reload the unpacked Copperminer extension in Chrome after updating. The new browser protocol is incompatible with the previous extension.
+- The document identity path and subsequent metadata requests are covered by Chromium integration tests with controlled responses. Live authenticated Instagram metadata availability remains unverified. Service-side access restrictions and rate limits still apply.
+
 ## 0.4.12 — 2026-12-13
 
 ### Added

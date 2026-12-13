@@ -263,7 +263,7 @@ def embedded(obj):
             yield from embedded(value)
 
 
-def classify(response, data=None, media=False):
+def classify(response, data=None, media=False, browser=False):
     status = response.status_code
     location = response.headers.get("Location", "").lower()
     data = data or {}
@@ -291,9 +291,16 @@ def classify(response, data=None, media=False):
         or data.get("challenge_url")
     ):
         raise Intervention(
+            "Complete Instagram verification in the selected browser tab."
+            if browser else
             "Complete Instagram verification in your browser and reimport cookies."
         )
     if status == 401 or "login" in message or location == WEB:
+        if browser:
+            raise Intervention(
+                "Instagram rejected the API request with a sign-in requirement; "
+                "this does not establish that the browser session has expired."
+            )
         raise Intervention("Instagram sign-in required or session expired.")
     if status == 403 or "not authorized" in message or "private" in message:
         raise Error("Instagram access denied. Check account permissions.")
@@ -334,12 +341,25 @@ class Client:
 
     def validate(self):
         if self.bridge is not None:
-            data = self.api("accounts/current_user/", edit="true")
-            if not isinstance(data.get("user"), dict):
-                raise Intervention("Sign in to Instagram in the selected regular Chrome tab.")
-            self.viewer = pk(data["user"])
+            self.log("Checking the account identity in the selected Chrome document.")
+            try:
+                status, _, data, is_json = self.bridge.request(
+                    "document/identity", False, {}, self.stop, ""
+                )
+            except instagram_bridge.BridgeError as exc:
+                raise Intervention(f"Instagram browser identity: {exc}") from None
+            if (status != 200 or not is_json or not isinstance(data, dict)
+                    or data.get("source") != "document"
+                    or not isinstance(data.get("viewer"), str)
+                    or not re.fullmatch(r"[1-9][0-9]{0,29}", data["viewer"])):
+                raise Intervention(
+                    "Could not establish the signed-in account from the selected Chrome document. "
+                    "Reload the unpacked Copperminer extension and select an already signed-in Instagram tab."
+                )
+            self.viewer = data["viewer"]
             self.scope = hashlib.sha256(self.viewer.encode()).hexdigest()[:20]
-            self.log("Instagram account verified through regular Chrome.")
+            self.log("Instagram document account identified through regular Chrome. "
+                     "Instagram still decides access for each metadata request.")
             return
         if self.viewer:
             try:
@@ -409,6 +429,9 @@ class Client:
         if not instagram_bridge.allowed(path, post):
             raise Error("This operation is not supported by the browser connection.")
         url = WEB + ("web/search/topsearch/" if path == "web/search/topsearch/" else "api/v1/" + path)
+        # Only the allowlisted operation name, never query values, identifiers
+        # or response contents, may appear in diagnostic messages.
+        operation = re.sub(r"[0-9]+", "<id>", path)
         for attempt in range(3):
             PACER.wait(url, stop_event=self.stop, polite=self.polite)
             try:
@@ -416,7 +439,13 @@ class Client:
                     path, post, params, self.stop, self.viewer
                 )
             except instagram_bridge.BridgeError as exc:
-                raise Intervention(str(exc)) from None
+                raise Intervention(f"Instagram browser request {operation}: {exc}") from None
+            if status == 0:
+                raise Intervention(
+                    f"Instagram browser request {operation}: redirect (HTTP status and "
+                    "destination hidden by the browser). Check the selected Instagram "
+                    "tab for access or verification requirements."
+                )
             response = requests.Response()
             response.status_code = status
             if retry:
@@ -425,15 +454,20 @@ class Client:
             if status in (500, 502, 503, 504) and attempt < 2:
                 self.log(f"Transient Instagram connection error. Retry {attempt + 1}/2.")
                 continue
-            if not is_json:
-                classify(response)
-                raise Intervention(
-                    "Instagram returned a web page. Check sign-in in the selected Chrome tab."
-                )
-            if not isinstance(data, dict):
-                classify(response)
-                raise Error("Invalid Instagram response.")
-            classify(response, data)
+            kind = "JSON" if is_json else "non-JSON"
+            try:
+                classify(response, data if isinstance(data, dict) and is_json else None,
+                         browser=True)
+                if not is_json:
+                    raise Intervention(
+                        "Instagram returned a non-JSON response. Check the selected Chrome tab."
+                    )
+                if not isinstance(data, dict):
+                    raise Error("Invalid Instagram response.")
+            except Error as exc:
+                raise type(exc)(
+                    f"Instagram browser request {operation} (HTTP {status}, {kind}): {exc}"
+                ) from None
             return data
 
     def api(self, path, post=False, **params):
