@@ -1001,11 +1001,19 @@ class BrowserCapture {
 
   async inspectPage(identity, scroll) {
     if (!this.active()) throw new Error("cancelled");
+    if (this.automatic) {
+      const tab = await chrome.tabs.get(this.target.tabId);
+      if (!this.active() || tab.active || !this.ownsWorker()) throw new Error("worker");
+    }
     const results = await chrome.scripting.executeScript({
       target: {tabId: this.target.tabId, documentIds: [identity.documentId]},
       args: [scroll, this.automatic],
       func: (move, automatic) => {
-        if (automatic && !document.hidden) return {revoked: true};
+        // Tab selection is enforced by the owner and tabs.get above.
+        // Visibility alone is not ownership (e.g. headless renderers can
+        // report visible). Also stop a dispatched script if the document
+        // has gained interactive focus before the mutation executes.
+        if (automatic && !document.hidden && document.hasFocus()) return {revoked: true};
         const main = document.querySelector("main,[role=main]");
         let root = document.scrollingElement;
         if (!root || !main) return null;

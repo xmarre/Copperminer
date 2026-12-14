@@ -664,7 +664,11 @@ class BrowserCaptureIntegration(unittest.TestCase):
                         # From here, no browser clicks, scrolls or navigation
                         # are performed by the test.
                         wait_for(future.done)
-                        first = future.result()["_instagram"]
+                        try:
+                            first = future.result()["_instagram"]
+                        except Exception:
+                            print("Capture failure:", logs[-12:], navigation[-8:], flush=True)
+                            raise
                         print("discovery", time.monotonic() - start, flush=True)
                         self.assertEqual(first["user"]["pk"], "57")
                         self.assertEqual(
