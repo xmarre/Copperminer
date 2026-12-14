@@ -443,6 +443,99 @@ function mergeCaptureMedia(old, fresh) {
   return out;
 }
 
+// Owned by the connection, not an individual capture. Late restrictions
+// must remain observable while a debugger is parked or being handed over.
+class WorkerRestrictionGuard {
+  constructor(c, tabId) {
+    this.c = c;
+    this.target = {tabId};
+    this.frame = null;
+    this.pending = new Map();
+    this.reads = new Map();
+    this.closed = false;
+    this.event = (source, method, params) => {
+      if (!this.closed && source.tabId === tabId && !source.sessionId)
+        this.onEvent(method, params);
+    };
+    chrome.debugger.onEvent.addListener(this.event);
+  }
+
+  reject(reason = "rejected") {
+    if (this.closed || this.c.closed || this.c.restricted) return;
+    this.c.restricted = reason;
+    void this.c.capture?.fail(reason);
+    void releaseDebugger(this.c);
+  }
+
+  onEvent(method, p) {
+    if (method === "Page.frameNavigated" && !p.frame.parentId) {
+      this.frame = p.frame.id;
+      if (/\/(?:accounts\/login|challenge|checkpoint|two_factor)(?:\/|$)/.test(p.frame.url))
+        this.reject();
+    } else if (method === "Page.navigatedWithinDocument" && p.frameId === this.frame) {
+      if (/\/(?:accounts\/login|challenge|checkpoint|two_factor)(?:\/|$)/.test(p.url))
+        this.reject();
+    } else if (method === "Network.responseReceived") {
+      const r = p.response;
+      if (p.frameId !== this.frame ||
+          !(p.type === "Document" || (["XHR", "Fetch"].includes(p.type) &&
+            captureMetadataURL(r.url)))) return;
+      if ([401, 403, 429].includes(r.status)) { this.reject(); return; }
+      if (p.type === "Document" || r.status !== 200 ||
+          !/(?:json|javascript|text\/plain|multipart\/mixed)/i.test(r.mimeType || "")) return;
+      if (this.pending.size >= 256) { this.reject("limit"); return; }
+      this.pending.set(p.requestId, true);
+    } else if (method === "Network.loadingFailed") {
+      this.pending.delete(p.requestId);
+    } else if (method === "Network.loadingFinished" && this.pending.delete(p.requestId)) {
+      if (p.encodedDataLength <= CAPTURE_MAX_BODY) void this.read(p.requestId);
+    }
+  }
+
+  read(id) {
+    if (this.reads.has(id)) return this.reads.get(id);
+    if (this.closed || this.c.restricted) return Promise.resolve(null);
+    if (this.reads.size >= 32) {
+      this.reject("limit");
+      return Promise.resolve(null);
+    }
+    const task = (async () => {
+      try {
+        const body = await chrome.debugger.sendCommand(this.target, "Network.getResponseBody", {requestId: id});
+        if (typeof body.body !== "string" || body.body.length > CAPTURE_MAX_BODY) return null;
+        const text = body.base64Encoded ?
+          new TextDecoder().decode(Uint8Array.from(atob(body.body), x => x.charCodeAt(0))) : body.body;
+        const roots = captureParse(text);
+        if (roots.some(captureRestriction)) this.reject();
+        return roots;
+      } catch { return null; }
+    })();
+    this.reads.set(id, task);
+    void task.finally(() => this.reads.delete(id));
+    return task;
+  }
+
+  async drain() {
+    const deadline = Date.now() + 20000;
+    while (!this.closed && !this.c.closed && !this.c.restricted &&
+           (this.pending.size || this.reads.size) && Date.now() < deadline)
+      await new Promise(resolve => setTimeout(resolve, 100));
+    return !this.closed && !this.c.closed && !this.c.restricted &&
+      !this.pending.size && !this.reads.size;
+  }
+
+  reset() {
+    this.pending.clear();
+    this.frame = null;
+  }
+
+  close() {
+    this.closed = true;
+    this.reset();
+    chrome.debugger.onEvent.removeListener(this.event);
+  }
+}
+
 class BrowserCapture {
   constructor(connection, request, identity, render) {
     this.c = connection;
@@ -523,6 +616,7 @@ class BrowserCapture {
 
   async start() {
     if (this.state !== "ready" || this.starting || this.closed || this.c.closed) return;
+    if (this.c.restricted) { await this.fail(this.c.restricted); return; }
     this.starting = true;
     this.render(this);
     try {
@@ -533,10 +627,19 @@ class BrowserCapture {
       const previous = this.c.parked;
       const reused = previous?.attached && previous.target.tabId === this.target.tabId;
       if (reused) {
+        if (this.c.guard && !await this.c.guard.drain())
+          throw new Error(this.c.restricted || "debugger");
+        if (this.closed || this.c.closed || this.state !== "ready" || this.c.restricted)
+          throw new Error(this.c.restricted || "debugger");
         clearTimeout(previous.expiry);
         this.c.parked = null;
         this.port = previous.port;
         previous.port = null;
+        const port = this.port;
+        port?.onDisconnect.addListener(() => {
+          if (this.port === port && !this.closed && ["ready", "recording", "finishing"].includes(this.state))
+            void this.fail("debugger");
+        });
         await previous.dispose();
       } else {
         await releaseDebugger(this.c);
@@ -572,6 +675,7 @@ class BrowserCapture {
       if (this.closed || this.c.closed || this.state !== "ready") { await this.detach(); return; }
       this.frame = tree.frameTree.frame.id;
       this.loader = tree.frameTree.frame.loaderId;
+      if (this.automatic && this.c.guard) this.c.guard.frame = this.frame;
       this.route = this.automatic ? null : captureRoute(this, tree.frameTree.frame.url);
       if (!this.automatic && !this.route) throw new Error("scope");
       if (!reused) await chrome.debugger.sendCommand(this.target, "Network.enable", {
@@ -579,11 +683,12 @@ class BrowserCapture {
         maxResourceBufferSize: CAPTURE_MAX_BODY,
       });
       if (this.closed || this.c.closed || this.state !== "ready") { await this.detach(); return; }
+      if (this.c.restricted) throw new Error(this.c.restricted);
       this.state = "recording";
       this.render(this);
       if (this.automatic) void this.runAutomatic();
     } catch (e) {
-      if (!this.closed) await this.fail(e.message === "scope" || e.message === "account" ? e.message : "debugger");
+      if (!this.closed) await this.fail(["scope", "account", "worker", "rejected", "limit"].includes(e.message) ? e.message : "debugger");
     } finally {
       this.starting = false;
       if (!this.closed) this.render(this);
@@ -675,7 +780,10 @@ class BrowserCapture {
       if (this.closed || this.c.closed || record.generation !== this.generation) return;
       // Retrieve the completed body before the browser can evict it. Keep
       // it only in this bounded task until the new document is verified.
-      const body = await chrome.debugger.sendCommand(this.target, "Network.getResponseBody", {requestId: id});
+      const guard = this.automatic ? this.c.guard : null;
+      const body = guard ? null :
+        await chrome.debugger.sendCommand(this.target, "Network.getResponseBody", {requestId: id});
+      const guardedRoots = guard ? await guard.read(id) : null;
       let identity = null;
       const deadline = Date.now() + 10000;
       do {
@@ -689,9 +797,9 @@ class BrowserCapture {
           identity.route.key !== record.route.key) return;
       if (this.closed || this.c.closed || !["recording", "finishing"].includes(this.state) ||
           record.generation !== this.generation) return;
-      if (typeof body.body !== "string" || body.body.length > CAPTURE_MAX_BODY) return;
-      let text = body.body;
-      if (body.base64Encoded) {
+      if (guard ? !guardedRoots : (typeof body.body !== "string" || body.body.length > CAPTURE_MAX_BODY)) return;
+      let text = body?.body;
+      if (body?.base64Encoded) {
         text = new TextDecoder().decode(Uint8Array.from(atob(text), x => x.charCodeAt(0)));
       }
       // Never retain an unfiltered response body.
@@ -702,7 +810,7 @@ class BrowserCapture {
           !["recording", "finishing"].includes(this.state)) return;
       const started = performance.now();
       this.stats.bodies++;
-      for (const root of captureParse(text)) {
+      for (const root of guard ? guardedRoots : captureParse(text)) {
         this.stats.roots++;
         if (captureRestriction(root)) { await this.fail("rejected"); return; }
         if (root?.status === "fail" || (Array.isArray(root?.errors) && root.errors.length)) continue;
@@ -782,7 +890,7 @@ class BrowserCapture {
   }
 
   active() {
-    return !this.closed && !this.c.closed && this.state === "recording";
+    return !this.closed && !this.c.closed && !this.c.restricted && this.state === "recording";
   }
 
   async delay(ms) {
@@ -850,7 +958,9 @@ class BrowserCapture {
     this.inflight.clear();
     this.pagination.delete(expected.category + ":" + expected.key);
     const tab = await chrome.tabs.get(this.target.tabId);
-    if (!this.active() || tab.active || this.c.workerId !== tab.id) throw new Error("worker");
+    if (this.c.guard && !await this.c.guard.drain())
+      throw new Error(this.c.restricted || "navigation");
+    if (!this.active() || tab.active || this.c.workerId !== tab.id) throw new Error(this.c.restricted || "worker");
     this.stats.navigations++;
     await chrome.tabs.update(tab.id, {url});
     const deadline = Date.now() + 30000;
@@ -1083,7 +1193,7 @@ class BrowserCapture {
         else await this.finish();
       }
     } catch (e) {
-      if (this.active()) await this.fail(["scope", "account", "limit", "conflict", "navigation", "unavailable"].includes(e.message) ?
+      if (this.active()) await this.fail(["scope", "account", "limit", "conflict", "navigation", "unavailable", "worker", "rejected"].includes(e.message) ?
         e.message : "debugger");
     }
   }
@@ -1120,7 +1230,7 @@ class BrowserCapture {
       const snapshot = {state: "finished", viewer: this.viewer, user: this.user,
         automatic: this.automatic, stats: {...this.stats}, coverage: {...this.coverage},
         stopReason: this.stopReason};
-      if (this.automatic && this.kind === "Post" && this.attached && !this.stopReason) {
+      if (this.automatic && this.kind === "Post" && this.attached && !this.stopReason && !this.c.restricted) {
         this.c.parked = this;
         this.expiry = setTimeout(() => {
           if (this.c.parked === this) void releaseDebugger(this.c);
@@ -1168,6 +1278,7 @@ class BrowserCapture {
         port.onDisconnect.addListener(finish);
         try { port.postMessage({type: "detach"}); } catch { finish(); }
       });
+      if (this.automatic) this.c.guard?.reset();
       // Release the renderer, decoders and any pending site requests
       // between jobs without closing and recreating the worker tab.
       if (this.automatic && !this.c.closed && this.c.workerId === this.target.tabId) {

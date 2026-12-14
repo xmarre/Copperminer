@@ -380,7 +380,9 @@ async function ensureWorker(c) {
       if (c.worker === port) {
         c.worker = null;
         c.workerId = null;
-        void c.capture?.fail("worker");
+        c.guard?.close();
+        c.guard = null;
+        void c.capture?.fail(c.restricted || "worker");
         void releaseDebugger(c);
       }
       reject(new Error("worker"));
@@ -388,6 +390,7 @@ async function ensureWorker(c) {
     port.onMessage.addListener(({id}) => {
       if (c.closed || c.worker !== port) return reject(new Error("worker"));
       c.workerId = id;
+      c.guard = new WorkerRestrictionGuard(c, id);
       resolve();
     });
   });
@@ -406,8 +409,11 @@ async function disposeCapture(c, reuse = false) {
   if (!reuse) await releaseDebugger(c);
   else await c.releasing;
   if (c.closed && c.worker) {
+    c.guard?.close();
+    c.guard = null;
     c.worker.disconnect();
     c.worker = null;
+    c.workerId = null;
   }
   if (c?.capture && c.capture !== c.parked) {
     await c.capture.dispose();
@@ -423,6 +429,11 @@ async function captureCommand(c, request) {
       if (request.viewer !== c.viewer) return {error: "account"};
       await releaseDebugger(c);
       return captureResult({state: "released"});
+    }
+    if (c.restricted) {
+      if (request.path === "capture/prepare")
+        return captureResult({state: "failed", reason: c.restricted});
+      return captureResult({state: "failed", reason: c.restricted});
     }
     const job = request.params?.job;
     if (typeof job !== "string" || !/^[0-9a-f]{32}$/.test(job)) return {error: "tab"};
@@ -449,6 +460,7 @@ async function captureCommand(c, request) {
         if (!c.workerId) return {error: "tab"};
       }
       if (c.closed || connection !== c) return {error: "tab"};
+      if (c.restricted) return captureResult({state: "failed", reason: c.restricted});
       const tab = c.automatic ? c.workerId : c.tab;
       const s = new BrowserCapture(c, request, (_, viewer) =>
         currentCaptureIdentity({tab}, viewer), value => {
