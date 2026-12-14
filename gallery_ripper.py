@@ -5591,10 +5591,10 @@ class GalleryRipperApp(tb.Window):
             "1. Open chrome://extensions and enable Developer mode.\n"
             "2. Choose Load unpacked and select the browser_extension folder.\n"
             "The folder path has been copied to your clipboard:\n" + folder + "\n\n"
-            "3. Open any signed-in Instagram tab. This tab will be used for downloads.\n"
+            "3. Open a signed-in Instagram tab for account verification.\n"
             "4. Start Discover Galleries, then open the Copperminer extension.\n"
             "5. Select the tab, enable automatic navigation and paste the connection code.\n"
-            "6. Keep both tabs open. Enter subsequent profile URLs in Copperminer.\n\n"
+            "6. Keep both tabs open. Leave the muted worker tab in the background.\n\n"
             "Chrome displays a debugging notice during capture. No per-profile confirmation is required."
         )
 

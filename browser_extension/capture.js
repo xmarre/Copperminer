@@ -443,6 +443,111 @@ function mergeCaptureMedia(old, fresh) {
   return out;
 }
 
+// Owned by the connection, not an individual capture. Late restrictions
+// must remain observable while a debugger is parked or being handed over.
+class WorkerRestrictionGuard {
+  constructor(c, tabId) {
+    this.c = c;
+    this.target = {tabId};
+    this.frame = null;
+    this.pending = new Map();
+    this.inflight = new Set();
+    this.reads = new Map();
+    this.closed = false;
+    this.event = (source, method, params) => {
+      if (!this.closed && source.tabId === tabId && !source.sessionId)
+        this.onEvent(method, params);
+    };
+    chrome.debugger.onEvent.addListener(this.event);
+  }
+
+  reject(reason = "rejected") {
+    if (this.closed || this.c.closed || this.c.restricted) return;
+    this.c.restricted = reason;
+    void this.c.capture?.fail(reason);
+    void releaseDebugger(this.c);
+    revokeWorker(this.c);
+  }
+
+  onEvent(method, p) {
+    if (method === "Page.frameNavigated" && !p.frame.parentId) {
+      this.frame = p.frame.id;
+      if (/\/(?:accounts\/login|challenge|checkpoint|two_factor)(?:\/|$)/.test(p.frame.url))
+        this.reject();
+    } else if (method === "Page.navigatedWithinDocument" && p.frameId === this.frame) {
+      if (/\/(?:accounts\/login|challenge|checkpoint|two_factor)(?:\/|$)/.test(p.url))
+        this.reject();
+    } else if (method === "Network.requestWillBeSent") {
+      if (p.frameId === this.frame && (!p.type || ["XHR", "Fetch"].includes(p.type)) &&
+          captureMetadataURL(p.request?.url)) {
+        if (this.inflight.size >= 256) { this.reject("limit"); return; }
+        this.inflight.add(p.requestId);
+      }
+    } else if (method === "Network.responseReceived") {
+      const r = p.response;
+      if (p.frameId !== this.frame ||
+          !(p.type === "Document" || (["XHR", "Fetch"].includes(p.type) &&
+            captureMetadataURL(r.url)))) return;
+      if ([401, 403, 429].includes(r.status)) { this.reject(); return; }
+      if (p.type === "Document" || r.status !== 200 ||
+          !/(?:json|javascript|text\/plain|multipart\/mixed)/i.test(r.mimeType || "")) return;
+      if (this.pending.size >= 256) { this.reject("limit"); return; }
+      this.pending.set(p.requestId, true);
+    } else if (method === "Network.loadingFailed") {
+      this.inflight.delete(p.requestId);
+      this.pending.delete(p.requestId);
+    } else if (method === "Network.loadingFinished") {
+      this.inflight.delete(p.requestId);
+      if (this.pending.delete(p.requestId) && p.encodedDataLength <= CAPTURE_MAX_BODY)
+        void this.read(p.requestId);
+    }
+  }
+
+  read(id) {
+    if (this.reads.has(id)) return this.reads.get(id);
+    if (this.closed || this.c.restricted) return Promise.resolve(null);
+    if (this.reads.size >= 32) {
+      this.reject("limit");
+      return Promise.resolve(null);
+    }
+    const task = (async () => {
+      try {
+        const body = await chrome.debugger.sendCommand(this.target, "Network.getResponseBody", {requestId: id});
+        if (typeof body.body !== "string" || body.body.length > CAPTURE_MAX_BODY) return null;
+        const text = body.base64Encoded ?
+          new TextDecoder().decode(Uint8Array.from(atob(body.body), x => x.charCodeAt(0))) : body.body;
+        const roots = captureParse(text);
+        if (roots.some(captureRestriction)) this.reject();
+        return roots;
+      } catch { return null; }
+    })();
+    this.reads.set(id, task);
+    void task.finally(() => this.reads.delete(id));
+    return task;
+  }
+
+  async drain() {
+    const deadline = Date.now() + 20000;
+    while (!this.closed && !this.c.closed && !this.c.restricted &&
+           (this.inflight.size || this.pending.size || this.reads.size) && Date.now() < deadline)
+      await new Promise(resolve => setTimeout(resolve, 100));
+    return !this.closed && !this.c.closed && !this.c.restricted &&
+      !this.inflight.size && !this.pending.size && !this.reads.size;
+  }
+
+  reset() {
+    this.inflight.clear();
+    this.pending.clear();
+    this.frame = null;
+  }
+
+  close() {
+    this.closed = true;
+    this.reset();
+    chrome.debugger.onEvent.removeListener(this.event);
+  }
+}
+
 class BrowserCapture {
   constructor(connection, request, identity, render) {
     this.c = connection;
@@ -459,13 +564,14 @@ class BrowserCapture {
     this.detail = request.params.detail || "";
     this.identity = identity;
     this.render = render;
-    this.target = {tabId: connection.tab};
+    this.target = {tabId: this.automatic ? connection.workerId : connection.tab};
+    this.workerGeneration = connection.workerGeneration;
     this.state = "ready";
     this.reason = "";
     this.records = new Map();
     this.observations = 0;
     this.uniqueCount = 0;
-    this.stats = {responses: 0, bodies: 0, roots: 0, candidates: 0, normalized: 0, bootstrap: 0};
+    this.stats = {attachments: 0, navigations: 0, navigationMs: 0, settleMs: 0, parseMs: 0, responses: 0, bodies: 0, roots: 0, candidates: 0, normalized: 0, bootstrap: 0};
     this.pending = new Map();
     this.inflight = new Map();
     this.pagination = new Map();
@@ -476,6 +582,7 @@ class BrowserCapture {
     this.closed = false;
     this.starting = false;
     this.generation = 0;
+    this.activity = performance.now();
     this.frame = null;
     this.loader = null;
     this.route = null;
@@ -489,19 +596,35 @@ class BrowserCapture {
     };
   }
 
+  ownsWorker() {
+    return !this.automatic || (!this.c.closed && !this.c.restricted &&
+      this.c.workerId === this.target.tabId &&
+      this.c.workerGeneration === this.workerGeneration);
+  }
+
   async inScope() {
     try { return !!captureRoute(this, (await chrome.tabs.get(this.target.tabId)).url); }
     catch { return false; }
   }
 
-  async verify() {
+  verify() {
+    // Coalesce simultaneous response checks only within the same loader.
+    if (this.checking?.generation === this.generation) return this.checking.promise;
+    const check = {generation: this.generation, promise: this.verifyDocument()};
+    this.checking = check;
+    return check.promise.finally(() => {
+      if (this.checking === check) this.checking = null;
+    });
+  }
+
+  async verifyDocument() {
     try {
-      if (this.closed || this.c.closed) return null;
+      if (this.closed || this.c.closed || !this.ownsWorker()) return null;
       const tab = await chrome.tabs.get(this.target.tabId);
       const route = captureRoute(this, tab.url);
-      if (!route || tab.incognito) return null;
+      if (!route || tab.incognito || (this.automatic && (tab.active || this.c.workerId !== tab.id))) return null;
       const identity = await this.identity(this.c, this.viewer);
-      if (this.closed || this.c.closed) return null;
+      if (this.closed || this.c.closed || !this.ownsWorker()) return null;
       if (identity && (identity.changed || identity.viewer !== this.viewer)) {
         void this.fail("account");
         return null;
@@ -512,66 +635,100 @@ class BrowserCapture {
 
   async start() {
     if (this.state !== "ready" || this.starting || this.closed || this.c.closed) return;
+    if (!this.ownsWorker()) { await this.fail(this.c.restricted || "worker"); return; }
     this.starting = true;
     this.render(this);
     try {
-      if (this.automatic) {
-        const initial = await this.identity(this.c, this.viewer);
-        if (!initial || initial.viewer !== this.viewer) throw new Error("account");
-      } else if (!(await this.verify())) throw new Error("account");
+      if (!this.automatic && !(await this.verify())) throw new Error("account");
       if (this.closed || this.c.closed || this.state !== "ready") return;
       chrome.debugger.onEvent.addListener(this.event);
       chrome.debugger.onDetach.addListener(this.detached);
-      this.port = chrome.runtime.connect({name: "copperminer-capture"});
-      this.attachPromise = new Promise((resolve, reject) => {
+      const previous = this.c.parked;
+      const reused = previous?.attached && previous.target.tabId === this.target.tabId;
+      if (reused) {
+        clearTimeout(previous.expiry);
+        if (this.c.guard && !await this.c.guard.drain())
+          throw new Error(this.c.restricted || "debugger");
+        if (this.closed || this.c.closed || this.state !== "ready" || !this.ownsWorker() ||
+            this.c.parked !== previous || !previous.attached || !previous.port)
+          throw new Error(this.c.restricted || "debugger");
+        this.c.parked = null;
+        this.port = previous.port;
+        previous.port = null;
         const port = this.port;
-        const timeout = setTimeout(() => reject(new Error("debugger")), 10000);
-        const listener = msg => {
-          if (msg.type !== "attached" && msg.type !== "failed") return;
-          clearTimeout(timeout);
-          port.onMessage.removeListener(listener);
-          if (msg.type === "attached") resolve();
-          else reject(new Error("debugger"));
-        };
-        port.onMessage.addListener(listener);
-        port.onDisconnect.addListener(() => {
-          clearTimeout(timeout);
-          reject(new Error("debugger"));
-          if (["recording", "finishing"].includes(this.state) && this.port === port)
+        port?.onDisconnect.addListener(() => {
+          if (this.port === port && !this.closed && ["ready", "recording", "finishing"].includes(this.state))
             void this.fail("debugger");
         });
-        port.postMessage({type: "attach", tabId: this.target.tabId});
-      });
-      await this.attachPromise;
+        await previous.dispose();
+      } else {
+        await releaseDebugger(this.c);
+        if (this.closed || this.c.closed) return;
+        this.stats.attachments++;
+        this.port = chrome.runtime.connect({name: "copperminer-capture"});
+        this.attachPromise = new Promise((resolve, reject) => {
+          const port = this.port;
+          const timeout = setTimeout(() => reject(new Error("debugger")), 10000);
+          const listener = msg => {
+            if (msg.type !== "attached" && msg.type !== "failed") return;
+            clearTimeout(timeout);
+            port.onMessage.removeListener(listener);
+            if (msg.type === "attached") resolve();
+            else reject(new Error("debugger"));
+          };
+          port.onMessage.addListener(listener);
+          port.onDisconnect.addListener(() => {
+            clearTimeout(timeout);
+            reject(new Error("debugger"));
+            if (["recording", "finishing"].includes(this.state) && this.port === port)
+              void this.fail("debugger");
+          });
+          port.postMessage({type: "attach", automatic: this.automatic, tabId: this.target.tabId});
+        });
+        await this.attachPromise;
+      }
       this.attached = true;
       if (this.closed || this.c.closed || this.state !== "ready") { await this.detach(); return; }
-      await chrome.debugger.sendCommand(this.target, "Page.enable");
+      if (!reused) await chrome.debugger.sendCommand(this.target, "Page.enable");
       if (this.closed || this.c.closed || this.state !== "ready") { await this.detach(); return; }
       const tree = await chrome.debugger.sendCommand(this.target, "Page.getFrameTree");
       if (this.closed || this.c.closed || this.state !== "ready") { await this.detach(); return; }
       this.frame = tree.frameTree.frame.id;
       this.loader = tree.frameTree.frame.loaderId;
+      if (this.automatic && this.c.guard) this.c.guard.frame = this.frame;
       this.route = this.automatic ? null : captureRoute(this, tree.frameTree.frame.url);
       if (!this.automatic && !this.route) throw new Error("scope");
-      await chrome.debugger.sendCommand(this.target, "Network.enable", {
+      if (!reused) await chrome.debugger.sendCommand(this.target, "Network.enable", {
         maxTotalBufferSize: 24 * 1024 * 1024,
         maxResourceBufferSize: CAPTURE_MAX_BODY,
       });
       if (this.closed || this.c.closed || this.state !== "ready") { await this.detach(); return; }
+      if (!this.ownsWorker()) throw new Error(this.c.restricted || "worker");
       this.state = "recording";
       this.render(this);
       if (this.automatic) void this.runAutomatic();
     } catch (e) {
-      if (!this.closed) await this.fail(e.message === "scope" || e.message === "account" ? e.message : "debugger");
+      if (!this.closed) await this.fail(["scope", "account", "worker", "rejected", "limit"].includes(e.message) ? e.message : "debugger");
     } finally {
       this.starting = false;
       if (!this.closed) this.render(this);
     }
   }
 
+  touch() {
+    this.activity = performance.now();
+    this.wake?.();
+  }
+
+  busy() {
+    return this.inflight.size || this.pending.size || this.tasks.size;
+  }
+
   onEvent(method, p) {
     if (!["recording", "finishing"].includes(this.state) || this.closed || this.c.closed) return;
+    if (method === "Page.loadEventFired") this.touch();
     if (method === "Page.frameNavigated" && !p.frame.parentId) {
+      this.touch();
       this.generation++;
       this.pending.clear();
       // Requests for the new loader may precede frameNavigated. Keep
@@ -581,20 +738,22 @@ class BrowserCapture {
       this.frame = p.frame.id;
       this.loader = p.frame.loaderId;
       this.route = captureRoute(this, p.frame.url);
-      if (!this.route) void this.fail("scope");
+      if (!this.route) void this.fail(/\/(?:accounts\/login|challenge|checkpoint|two_factor)(?:\/|$)/.test(p.frame.url)
+        ? "rejected" : "scope");
     } else if (method === "Page.navigatedWithinDocument" && p.frameId === this.frame) {
+      this.touch();
       this.generation++;
       this.pending.clear();
       this.inflight.clear();
       this.route = captureRoute(this, p.url);
-      if (!this.route) void this.fail("scope");
-    } else if (this.state !== "recording") {
-      return;
+      if (!this.route) void this.fail(/\/(?:accounts\/login|challenge|checkpoint|two_factor)(?:\/|$)/.test(p.url)
+        ? "rejected" : "scope");
     } else if (method === "Network.requestWillBeSent") {
       if (p.frameId === this.frame && (!p.type || ["XHR", "Fetch"].includes(p.type)) &&
           captureMetadataURL(p.request?.url)) {
         if (this.inflight.size >= 256) { void this.fail("limit"); return; }
         this.inflight.set(p.requestId, {loader: p.loaderId});
+        this.touch();
       }
     } else if (method === "Network.responseReceived") {
       const r = p.response;
@@ -610,6 +769,7 @@ class BrowserCapture {
       if (!this.route || p.frameId !== this.frame || p.loaderId !== this.loader ||
           !["XHR", "Fetch"].includes(p.type) || !captureMetadataURL(r.url)) return;
       this.stats.responses++;
+      this.touch();
       if (r.status === 401 || r.status === 403 || r.status === 429) {
         void this.fail("rejected"); return;
       }
@@ -617,10 +777,10 @@ class BrowserCapture {
       if (this.pending.size >= 256) { void this.fail("limit"); return; }
       this.pending.set(p.requestId, {generation: this.generation, route: {...this.route}});
     } else if (method === "Network.loadingFailed") {
-      this.pending.delete(p.requestId);
-      this.inflight.delete(p.requestId);
+      const tracked = this.pending.delete(p.requestId);
+      if (this.inflight.delete(p.requestId) || tracked) this.touch();
     } else if (method === "Network.loadingFinished") {
-      this.inflight.delete(p.requestId);
+      if (this.inflight.delete(p.requestId) || this.pending.has(p.requestId)) this.touch();
       const record = this.pending.get(p.requestId);
       this.pending.delete(p.requestId);
       if (!record || record.generation !== this.generation ||
@@ -628,7 +788,10 @@ class BrowserCapture {
       if (this.tasks.size >= 32) { void this.fail("limit"); return; }
       const task = this.consume(p.requestId, record);
       this.tasks.add(task);
-      void task.finally(() => this.tasks.delete(task));
+      void task.finally(() => {
+        this.tasks.delete(task);
+        this.touch();
+      });
     }
   }
 
@@ -637,7 +800,10 @@ class BrowserCapture {
       if (this.closed || this.c.closed || record.generation !== this.generation) return;
       // Retrieve the completed body before the browser can evict it. Keep
       // it only in this bounded task until the new document is verified.
-      const body = await chrome.debugger.sendCommand(this.target, "Network.getResponseBody", {requestId: id});
+      const guard = this.automatic ? this.c.guard : null;
+      const body = guard ? null :
+        await chrome.debugger.sendCommand(this.target, "Network.getResponseBody", {requestId: id});
+      const guardedRoots = guard ? await guard.read(id) : null;
       let identity = null;
       const deadline = Date.now() + 10000;
       do {
@@ -651,9 +817,9 @@ class BrowserCapture {
           identity.route.key !== record.route.key) return;
       if (this.closed || this.c.closed || !["recording", "finishing"].includes(this.state) ||
           record.generation !== this.generation) return;
-      if (typeof body.body !== "string" || body.body.length > CAPTURE_MAX_BODY) return;
-      let text = body.body;
-      if (body.base64Encoded) {
+      if (guard ? !guardedRoots : (typeof body.body !== "string" || body.body.length > CAPTURE_MAX_BODY)) return;
+      let text = body?.body;
+      if (body?.base64Encoded) {
         text = new TextDecoder().decode(Uint8Array.from(atob(text), x => x.charCodeAt(0)));
       }
       // Never retain an unfiltered response body.
@@ -662,8 +828,9 @@ class BrowserCapture {
           current.route.category !== record.route.category || current.route.key !== record.route.key ||
           record.generation !== this.generation || this.closed ||
           !["recording", "finishing"].includes(this.state)) return;
+      const started = performance.now();
       this.stats.bodies++;
-      for (const root of captureParse(text)) {
+      for (const root of guard ? guardedRoots : captureParse(text)) {
         this.stats.roots++;
         if (captureRestriction(root)) { await this.fail("rejected"); return; }
         if (root?.status === "fail" || (Array.isArray(root?.errors) && root.errors.length)) continue;
@@ -676,6 +843,7 @@ class BrowserCapture {
             if (this.accepting(record.generation)) this.acceptProfile(user, unavailable);
           }, record.generation);
       }
+      this.stats.parseMs += Math.round(performance.now() - started);
       this.render(this);
     } catch (e) {
       if (e.message === "limit" || e.message === "conflict") void this.fail(e.message);
@@ -742,11 +910,19 @@ class BrowserCapture {
   }
 
   active() {
-    return !this.closed && !this.c.closed && this.state === "recording";
+    return !this.closed && !this.c.closed && this.ownsWorker() && this.state === "recording";
   }
 
   async delay(ms) {
-    await new Promise(resolve => setTimeout(resolve, ms));
+    await new Promise(resolve => {
+      const wake = () => {
+        clearTimeout(timeout);
+        this.wake = null;
+        resolve();
+      };
+      const timeout = setTimeout(wake, ms);
+      this.wake = wake;
+    });
     return this.active();
   }
 
@@ -801,9 +977,11 @@ class BrowserCapture {
     this.pending.clear();
     this.inflight.clear();
     this.pagination.delete(expected.category + ":" + expected.key);
-    // Keep the browsing tab visible so the site's normal layout and
-    // lazy-loaded collections can run. This does not change window focus.
-    await chrome.tabs.update(this.target.tabId, {url, active: true});
+    if (this.c.guard && !await this.c.guard.drain())
+      throw new Error(this.c.restricted || "navigation");
+    if (!this.active()) throw new Error(this.c.restricted || "worker");
+    this.stats.navigations++;
+    await workerNavigate(this.c, this.workerGeneration, url);
     const deadline = Date.now() + 30000;
     while (this.active() && Date.now() < deadline) {
       const tab = await chrome.tabs.get(this.target.tabId);
@@ -813,21 +991,40 @@ class BrowserCapture {
         if (identity) {
           if (identity.route.category !== expected.category || identity.route.key !== expected.key)
             throw new Error("scope");
-          this.c.documentId = identity.documentId;
+          if (this.kind === "Post") {
+            if (!this.active()) throw new Error(this.c.restricted || "worker");
+            await chrome.scripting.executeScript({
+              target: {tabId: this.target.tabId, documentIds: [identity.documentId]},
+              func: () => {
+                if (!document.hidden) return;
+                for (const media of document.querySelectorAll("video,audio")) media.pause();
+              },
+            });
+          }
+          if (!this.active()) throw new Error(this.c.restricted || "worker");
           return identity;
         }
       }
-      await this.delay(250);
+      await this.delay(500);
     }
     throw new Error("navigation");
   }
 
   async inspectPage(identity, scroll) {
     if (!this.active()) throw new Error("cancelled");
+    if (this.automatic) {
+      const tab = await chrome.tabs.get(this.target.tabId);
+      if (!this.active() || tab.active || !this.ownsWorker()) throw new Error("worker");
+    }
     const results = await chrome.scripting.executeScript({
       target: {tabId: this.target.tabId, documentIds: [identity.documentId]},
-      args: [scroll],
-      func: move => {
+      args: [scroll, this.automatic],
+      func: (move, automatic) => {
+        // Tab selection is enforced by the owner and tabs.get above.
+        // A dispatched script must also stop if the document has gained
+        // interactive focus before mutation. Visibility alone is not
+        // equivalent to selection (e.g. headless renderers).
+        if (automatic && document.hasFocus()) return {revoked: true};
         const main = document.querySelector("main,[role=main]");
         let root = document.scrollingElement;
         if (!root || !main) return null;
@@ -852,33 +1049,58 @@ class BrowserCapture {
           viewport: root.clientHeight, bottom: root.scrollTop + root.clientHeight >= root.scrollHeight - 4};
       },
     });
+    if (!this.ownsWorker()) throw new Error("worker");
+    if (results[0]?.result?.revoked) {
+      // The renderer refused the mutation. Do not retry it on a focused
+      // document or infer that the collection has reached its end.
+      throw new Error("worker");
+    }
     if (results.length !== 1 || results[0].documentId !== identity.documentId) throw new Error("scope");
     return results[0].result;
   }
 
-  async settle() {
+  async timed(field, operation) {
+    const start = performance.now();
+    try { return await operation(); }
+    finally { this.stats[field] += Math.round(performance.now() - start); }
+  }
+
+  settle(interval = 1600) {
+    return this.timed("settleMs", () => this.waitQuiet(interval));
+  }
+
+  async waitQuiet(interval) {
     // Network responses remain bound to the current loader and account.
     // Wait for pending media responses before moving to another collection.
-    const deadline = Date.now() + 20000;
-    let last = this.stats.responses;
-    let quiet = Date.now();
-    while (this.active() && Date.now() < deadline) {
-      if (this.stats.responses !== last || this.inflight.size || this.pending.size || this.tasks.size) {
-        last = this.stats.responses;
-        quiet = Date.now();
-      }
-      if (Date.now() - quiet >= 1600) return true;
-      await this.delay(250);
+    const start = performance.now();
+    const deadline = start + 20000;
+    const running = () => !this.closed && !this.c.closed && this.ownsWorker() &&
+      ["recording", "finishing"].includes(this.state);
+    let observedBusy = false;
+    let quiet = start;
+    while (running() && performance.now() < deadline) {
+      const now = performance.now();
+      const busy = this.busy();
+      // Even if a completion arrives between polls, touch() records it.
+      // Busy-to-idle is also handled explicitly for asynchronous tasks.
+      if (busy || observedBusy) quiet = now;
+      observedBusy = !!busy;
+      const remaining = interval - (now - Math.max(quiet, this.activity));
+      if (!busy && remaining <= 0) return true;
+      await this.delay(Math.min(deadline - now, busy ? 250 : remaining));
     }
     return false;
   }
 
   async scanPage(url, scrolling) {
-    const identity = await this.navigate(url);
+    const before = this.observations, responses = this.stats.responses;
+    this.scanning = captureRoute(this, url);
+    const identity = await this.timed("navigationMs", () => this.navigate(url));
     const route = identity.route;
     const key = route.category + ":" + route.key;
     if (!await this.settle()) { this.coverage[key] = "network-busy"; return []; }
-    if (!await this.readBootstrap(identity)) throw new Error("scope");
+    if (!await this.timed("parseMs", () => this.readBootstrap(identity))) throw new Error("scope");
+    this.bootstrapGeneration = this.generation;
     const links = new Set();
     let stable = 0, signature = "", stalled = 0;
     while (this.active()) {
@@ -901,15 +1123,22 @@ class BrowserCapture {
       stable = page.bottom ? stalled : 0;
       signature = now;
       this.render(this);
-      if (!scrolling || this.privateUnavailable ||
-          stable >= (this.pagination.get(key) === true ? 8 : 3) || stalled >= 10) {
+      if ((!scrolling || this.privateUnavailable || (stable >= 1 && this.pagination.get(key) === false) ||
+          stable >= (this.pagination.get(key) === true ? 8 : 3) || stalled >= 10) && !this.busy()) {
         this.coverage[key] = this.privateUnavailable ? "access-limited" : scrolling ?
           (stalled >= 10 && !page.bottom ? "scroll-stalled" : this.pagination.get(key) === true ? "pagination-stalled" :
             this.pagination.get(key) === false ? "pagination-end" : "visible-end") : "page-observed";
+        if (this.observations === before && !this.privateUnavailable &&
+            !this.pagination.has(key) && this.coverage[key] !== "scroll-stalled")
+          this.coverage[key] = this.stats.responses > responses ? "no-matching-metadata" : "no-response";
         return [...links];
       }
-      if (!await this.delay(1000)) return [...links];
-      if (!await this.settle()) { this.coverage[key] = "network-busy"; return [...links]; }
+      // Intermediate scrolls need layout time. Keep the full quiet
+      // interval at a possible boundary and always drain tracked work.
+      if (!await this.settle(page.bottom || stalled ? 1600 : 500)) {
+        this.coverage[key] = "network-busy";
+        return [...links];
+      }
     }
     return [...links];
   }
@@ -918,8 +1147,29 @@ class BrowserCapture {
     try {
       return await this.scanPage(url, scrolling);
     } catch (e) {
-      if (e.message !== "unavailable") throw e;
       const route = captureRoute(this, url);
+      if (route && this.kind === "Profile" && !this.detail &&
+          route.category !== "Posts" && ["scope", "navigation"].includes(e.message) && this.active()) {
+        // A missing secondary tab can redirect to the profile. Never
+        // continue through login, challenge or an unrelated document.
+        const current = await this.verify();
+        if (current &&
+            (current.route.category === "Posts" || current.route.category === route.category) &&
+            await this.settle()) {
+          const verified = await this.verify();
+          if (!verified || verified.documentId !== current.documentId ||
+              verified.route.category !== current.route.category ||
+              verified.route.key !== current.route.key) throw e;
+          this.coverage[route.category + ":" + route.key] =
+            e.message === "scope" ? "redirected" : "navigation-timeout";
+          return [];
+        }
+      }
+      if (e.message !== "unavailable") {
+        if (route && ["scope", "navigation"].includes(e.message))
+          this.coverage[route.category + ":" + route.key] = e.message;
+        throw e;
+      }
       if (route) this.coverage[route.category + ":" + route.key] = "unavailable";
       // Continue only if this ordinary 404/410 document still identifies
       // the same viewer. Otherwise stop and retain earlier verified rows.
@@ -979,7 +1229,7 @@ class BrowserCapture {
         else await this.finish();
       }
     } catch (e) {
-      if (this.active()) await this.fail(["scope", "account", "limit", "conflict", "navigation", "unavailable"].includes(e.message) ?
+      if (this.active()) await this.fail(["scope", "account", "limit", "conflict", "navigation", "unavailable", "worker", "rejected"].includes(e.message) ?
         e.message : "debugger");
     }
   }
@@ -989,27 +1239,39 @@ class BrowserCapture {
     this.state = "finishing";
     this.render(this);
     try {
-      await Promise.all([...this.tasks]);
+      if (this.busy() && !await this.settle()) {
+        this.stopReason ||= "network-busy";
+        if (this.closed || this.state !== "finishing") return;
+        // An unsettled capture must not authorize complete detail metadata.
+      }
       if (this.closed || this.state !== "finishing") return;
       const identity = await this.verify();
       if (!identity) { await this.fail("account"); return; }
       const generation = this.generation;
-      const route = await this.readBootstrap(identity);
+      // Document identity does not imply immutable bootstrap metadata.
+      const route = await this.timed("parseMs", () => this.readBootstrap(identity));
       if (!route) { await this.fail("scope"); return; }
+      if (this.busy() && !await this.settle()) this.stopReason ||= "network-busy";
       const final = await this.verify();
       if (!final || final.documentId !== identity.documentId) { await this.fail("account"); return; }
       if (generation !== this.generation || route.category !== final.route.category ||
           route.key !== final.route.key || identity.route.category !== route.category ||
           identity.route.key !== route.key) { await this.fail("scope"); return; }
       if (this.closed || this.state !== "finishing") return;
+      if (this.busy()) this.stopReason ||= "network-busy";
       if (!this.user || (!this.observations && !this.hasAvatar())) {
         await this.fail("empty"); return;
       }
-      this.c.documentId = final.documentId;
+      if (!this.automatic) this.c.documentId = final.documentId;
       const snapshot = {state: "finished", viewer: this.viewer, user: this.user,
         automatic: this.automatic, stats: {...this.stats}, coverage: {...this.coverage},
         stopReason: this.stopReason};
-      await this.detach();
+      if (this.automatic && this.kind === "Post" && this.attached && !this.stopReason && !this.c.restricted) {
+        this.c.parked = this;
+        this.expiry = setTimeout(() => {
+          if (this.c.parked === this) void releaseDebugger(this.c);
+        }, 15000);
+      } else await this.detach();
       if (this.closed || this.c.closed || this.state !== "finishing") return;
       this.snapshot = {...snapshot, records: this.drain()};
       this.state = "finished";
@@ -1027,6 +1289,7 @@ class BrowserCapture {
   async detachImpl() {
     chrome.debugger.onEvent.removeListener(this.event);
     chrome.debugger.onDetach.removeListener(this.detached);
+    this.wake?.();
     this.pending.clear();
     this.inflight.clear();
     this.attached = false;
@@ -1051,6 +1314,12 @@ class BrowserCapture {
         port.onDisconnect.addListener(finish);
         try { port.postMessage({type: "detach"}); } catch { finish(); }
       });
+      if (this.automatic) this.c.guard?.reset();
+      // Release the renderer, decoders and any pending site requests
+      // between jobs without closing and recreating the worker tab.
+      if (this.automatic && this.ownsWorker()) {
+        try { await workerNavigate(this.c, this.workerGeneration, "about:blank"); } catch {}
+      }
     }
   }
 
@@ -1064,6 +1333,7 @@ class BrowserCapture {
     if (this.closed || this.c.closed || !["recording", "finishing"].includes(this.state)) return;
     this.state = "stopping";
     this.stopReason ||= reason;
+    if (this.scanning) this.coverage[this.scanning.category + ":" + this.scanning.key] ||= reason;
     // Do not read the new document or start more navigation. Earlier
     // records were already bound to the verified account and target.
     let identity = null;
@@ -1084,7 +1354,7 @@ class BrowserCapture {
       this.render(this);
       return;
     }
-    if (identity?.documentId) this.c.documentId = identity.documentId;
+    if (!this.automatic && identity?.documentId) this.c.documentId = identity.documentId;
     await this.detach();
     if (this.closed || this.c.closed || this.state !== "stopping") return;
     this.snapshot = {state: "finished", viewer: this.viewer, user: this.user,
