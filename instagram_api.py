@@ -503,8 +503,14 @@ class Client:
                 data = r.json()
             except ValueError:
                 classify(r)
+                if path == "graphql" and not self.viewer:
+                    raise Intervention(
+                        f"Public Instagram pagination returned a non-JSON response (HTTP {r.status_code}). "
+                        "Profile history is incomplete. Resolve any access requirements in Chrome, "
+                        "select Browser capture and run Discover Galleries again."
+                    ) from None
                 raise Intervention(
-                    "Instagram returned a web page. Check sign-in and verification."
+                    "Instagram returned a non-JSON response. Check sign-in and verification."
                 ) from None
             if not isinstance(data, dict):
                 classify(r)
@@ -814,7 +820,8 @@ class Client:
             av = re.search(r'"IG_USER_EIMU":"?(\d+)', html)
             if not (lsd and av):
                 raise Intervention(
-                    "Public pagination unavailable. Sign in to continue."
+                    "Public Instagram pagination metadata unavailable. Profile history is incomplete. "
+                    "Select Browser capture with a signed-in Chrome account and run Discover Galleries again."
                 )
             self.tokens = dict(lsd=lsd[1], av=av[1])
         variables = {

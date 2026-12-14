@@ -113,6 +113,18 @@ class Transport(unittest.TestCase):
             json.loads(self.c.api.call_args.kwargs["variables"])["id"], "page"
         )
 
+    def test_public_pagination_non_json_and_rate_limit(self):
+        for status, expected in [(200, "Public Instagram pagination.*HTTP 200.*Browser capture"),
+                                 (429, "rate limit"), (401, "sign-in")]:
+            with self.subTest(status=status):
+                self.c.request = Mock(return_value=nullcontext(
+                    Mock(status_code=status, headers={}, json=Mock(side_effect=ValueError))
+                ))
+                self.c.tokens = {"lsd": "test", "av": "0"}
+                with self.assertRaisesRegex(api.Intervention, expected):
+                    self.c.connection({"id": "page"}, "next")
+                self.c.request.assert_called_once()
+
     def test_browser_profile_and_stop(self):
         with (
             tempfile.TemporaryDirectory() as d,
@@ -957,6 +969,52 @@ class Storage(unittest.TestCase):
         run(False)
         self.assertEqual(self.c.request.call_count, 15)
 
+    def test_public_page_two_non_json_retains_archive_without_checkpoint(self):
+        self.c.viewer = ""
+        first = [dict(photo(i), code=str(i)) for i in range(1, 13)]
+        self.c.profile.return_value = dict(
+            USER, id="page", polaris_ordered_timeline_connection=dict(
+                edges=[dict(node=item) for item in first],
+                page_info=dict(has_next_page=True, end_cursor="next"),
+            ),
+        )
+        self.c.tokens = {"lsd": "test", "av": "0"}
+        self.c.api = api.Client.api.__get__(self.c)
+        self.c.post = Mock(side_effect=lambda code: photo(int(code)))
+        response = Mock(status_code=200, headers={}, json=Mock(side_effect=ValueError))
+        self.c.request = Mock(side_effect=lambda url, **kw: (
+            nullcontext(response) if url == api.WEB + "api/graphql" else stream(jpeg())
+        ))
+
+        def run(tree):
+            albums = [a for a in select(tree) if a[0] == "Posts"]
+            archive.download(ROOT, albums, self.root, self.log.append, tree["_instagram"])
+
+        tree = archive.discover(ROOT, self.log.append)
+        with self.assertRaisesRegex(api.Intervention, "Public Instagram pagination.*Browser capture"):
+            run(tree)
+        self.assertIn("Profile history is incomplete", tree["_instagram"]["blocked"])
+        self.assertEqual(len(list(self.root.rglob("*.jpg"))), 12)
+        self.assertEqual(self.c.post.call_count, 12)
+        self.assertTrue(any("Posts · page 2" in line for line in self.log))
+        self.assertTrue(any("download incomplete" in line for line in self.log))
+        with closing(archive.database(self.root / "Instagram")) as db:
+            self.assertEqual(db.execute("select count(*) from scans").fetchone()[0], 0)
+        requests_before = self.c.request.call_count
+        with self.assertRaises(api.Intervention):
+            run(tree)
+        self.assertEqual(self.c.request.call_count, requests_before)
+
+        # A later authorized, successful public response can resume the same archive.
+        response.json.side_effect = None
+        response.json.return_value = {"data": {"node": {api.TIMELINE: dict(
+            edges=[dict(node=dict(photo(13), code="13"))],
+            page_info=dict(has_next_page=False),
+        )}}}
+        run(archive.discover(ROOT, self.log.append))
+        self.assertEqual(len(list(self.root.rglob("*.jpg"))), 13)
+        self.assertEqual(self.c.post.call_count, 13)
+
     def test_public_resume_avoids_detail_requests(self):
         self.c.viewer = ""
         self.c.pages = Mock(return_value=[[photo(1)]])
@@ -1132,6 +1190,28 @@ class Storage(unittest.TestCase):
 
 
 class Preflight(unittest.TestCase):
+    def test_browser_capture_preference(self):
+        app = Mock()
+        settings = {"download_folder": "archive"}
+        with tempfile.TemporaryDirectory() as folder, patch.object(
+            gr, "SETTINGS_FILE", str(Path(folder) / "settings.json")
+        ):
+            gr.save_settings(settings)
+            for selected, expected in [
+                ("Browser capture", "Browser capture"),
+                ("Public", "Public"),
+                ("Browser capture", "Browser capture"),
+                ("Cookie file", "Public"),
+                ("Chrome", "Public"),
+            ]:
+                app.ig_mode.get.return_value = selected
+                gr.GalleryRipperApp.save_instagram_session_preference(app)
+                stored = gr.load_settings()
+                self.assertEqual(stored["download_folder"], "archive")
+                self.assertEqual(gr.persistent_instagram_mode(stored.get("instagram_session")), expected)
+            self.assertEqual(gr.persistent_instagram_mode(None), "Public")
+            self.assertEqual(gr.persistent_instagram_mode("unknown"), "Public")
+
     def test_direct_cdn_bypasses_cookie_file(self):
         app = Mock()
         app.ig_mode.get.return_value = "Cookie file"
@@ -1177,7 +1257,8 @@ class Preflight(unittest.TestCase):
 )
 class Interface(unittest.TestCase):
     def test_album_selection(self):
-        app = gr.GalleryRipperApp()
+        with patch.object(gr, "load_settings", return_value={}):
+            app = gr.GalleryRipperApp()
         self.addCleanup(app.destroy)
         app.url_var.set(ROOT)
         self.assertEqual(app.instagram_source(ROOT), "")
