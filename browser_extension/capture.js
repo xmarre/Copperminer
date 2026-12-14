@@ -476,6 +476,7 @@ class BrowserCapture {
     this.closed = false;
     this.starting = false;
     this.generation = 0;
+    this.activity = performance.now();
     this.frame = null;
     this.loader = null;
     this.route = null;
@@ -589,12 +590,20 @@ class BrowserCapture {
     }
   }
 
+  touch() {
+    this.activity = performance.now();
+    this.wake?.();
+  }
+
+  busy() {
+    return this.inflight.size || this.pending.size || this.tasks.size;
+  }
+
   onEvent(method, p) {
     if (!["recording", "finishing"].includes(this.state) || this.closed || this.c.closed) return;
-    if (method === "Page.loadEventFired" ||
-        (this.inflight.has(p.requestId) && ["Network.loadingFinished", "Network.loadingFailed"].includes(method)))
-      this.wake?.();
+    if (method === "Page.loadEventFired") this.touch();
     if (method === "Page.frameNavigated" && !p.frame.parentId) {
+      this.touch();
       this.generation++;
       this.pending.clear();
       // Requests for the new loader may precede frameNavigated. Keep
@@ -607,19 +616,19 @@ class BrowserCapture {
       if (!this.route) void this.fail(/\/(?:accounts\/login|challenge|checkpoint|two_factor)(?:\/|$)/.test(p.frame.url)
         ? "rejected" : "scope");
     } else if (method === "Page.navigatedWithinDocument" && p.frameId === this.frame) {
+      this.touch();
       this.generation++;
       this.pending.clear();
       this.inflight.clear();
       this.route = captureRoute(this, p.url);
       if (!this.route) void this.fail(/\/(?:accounts\/login|challenge|checkpoint|two_factor)(?:\/|$)/.test(p.url)
         ? "rejected" : "scope");
-    } else if (this.state !== "recording") {
-      return;
     } else if (method === "Network.requestWillBeSent") {
       if (p.frameId === this.frame && (!p.type || ["XHR", "Fetch"].includes(p.type)) &&
           captureMetadataURL(p.request?.url)) {
         if (this.inflight.size >= 256) { void this.fail("limit"); return; }
         this.inflight.set(p.requestId, {loader: p.loaderId});
+        this.touch();
       }
     } else if (method === "Network.responseReceived") {
       const r = p.response;
@@ -635,6 +644,7 @@ class BrowserCapture {
       if (!this.route || p.frameId !== this.frame || p.loaderId !== this.loader ||
           !["XHR", "Fetch"].includes(p.type) || !captureMetadataURL(r.url)) return;
       this.stats.responses++;
+      this.touch();
       if (r.status === 401 || r.status === 403 || r.status === 429) {
         void this.fail("rejected"); return;
       }
@@ -642,10 +652,10 @@ class BrowserCapture {
       if (this.pending.size >= 256) { void this.fail("limit"); return; }
       this.pending.set(p.requestId, {generation: this.generation, route: {...this.route}});
     } else if (method === "Network.loadingFailed") {
-      this.pending.delete(p.requestId);
-      this.inflight.delete(p.requestId);
+      const tracked = this.pending.delete(p.requestId);
+      if (this.inflight.delete(p.requestId) || tracked) this.touch();
     } else if (method === "Network.loadingFinished") {
-      this.inflight.delete(p.requestId);
+      if (this.inflight.delete(p.requestId) || this.pending.has(p.requestId)) this.touch();
       const record = this.pending.get(p.requestId);
       this.pending.delete(p.requestId);
       if (!record || record.generation !== this.generation ||
@@ -655,7 +665,7 @@ class BrowserCapture {
       this.tasks.add(task);
       void task.finally(() => {
         this.tasks.delete(task);
-        this.wake?.();
+        this.touch();
       });
     }
   }
@@ -916,17 +926,22 @@ class BrowserCapture {
   async waitQuiet(interval) {
     // Network responses remain bound to the current loader and account.
     // Wait for pending media responses before moving to another collection.
-    const deadline = Date.now() + 20000;
-    let last = this.stats.responses;
-    let quiet = Date.now();
-    while (this.active() && Date.now() < deadline) {
-      if (this.stats.responses !== last || this.inflight.size || this.pending.size || this.tasks.size) {
-        last = this.stats.responses;
-        quiet = Date.now();
-      }
-      const remaining = interval - (Date.now() - quiet);
-      if (remaining <= 0) return true;
-      await this.delay(remaining);
+    const start = performance.now();
+    const deadline = start + 20000;
+    const running = () => !this.closed && !this.c.closed &&
+      ["recording", "finishing"].includes(this.state);
+    let observedBusy = false;
+    let quiet = start;
+    while (running() && performance.now() < deadline) {
+      const now = performance.now();
+      const busy = this.busy();
+      // Even if a completion arrives between polls, touch() records it.
+      // Busy-to-idle is also handled explicitly for asynchronous tasks.
+      if (busy || observedBusy) quiet = now;
+      observedBusy = !!busy;
+      const remaining = interval - (now - Math.max(quiet, this.activity));
+      if (!busy && remaining <= 0) return true;
+      await this.delay(Math.min(deadline - now, busy ? 250 : remaining));
     }
     return false;
   }
@@ -962,8 +977,8 @@ class BrowserCapture {
       stable = page.bottom ? stalled : 0;
       signature = now;
       this.render(this);
-      if (!scrolling || this.privateUnavailable || (stable >= 1 && this.pagination.get(key) === false) ||
-          stable >= (this.pagination.get(key) === true ? 8 : 3) || stalled >= 10) {
+      if ((!scrolling || this.privateUnavailable || (stable >= 1 && this.pagination.get(key) === false) ||
+          stable >= (this.pagination.get(key) === true ? 8 : 3) || stalled >= 10) && !this.busy()) {
         this.coverage[key] = this.privateUnavailable ? "access-limited" : scrolling ?
           (stalled >= 10 && !page.bottom ? "scroll-stalled" : this.pagination.get(key) === true ? "pagination-stalled" :
             this.pagination.get(key) === false ? "pagination-end" : "visible-end") : "page-observed";
@@ -992,8 +1007,13 @@ class BrowserCapture {
         // A missing secondary tab can redirect to the profile. Never
         // continue through login, challenge or an unrelated document.
         const current = await this.verify();
-        if (current && !this.inflight.size && !this.pending.size && !this.tasks.size &&
-            (current.route.category === "Posts" || current.route.category === route.category)) {
+        if (current &&
+            (current.route.category === "Posts" || current.route.category === route.category) &&
+            await this.settle()) {
+          const verified = await this.verify();
+          if (!verified || verified.documentId !== current.documentId ||
+              verified.route.category !== current.route.category ||
+              verified.route.key !== current.route.key) throw e;
           this.coverage[route.category + ":" + route.key] =
             e.message === "scope" ? "redirected" : "navigation-timeout";
           return [];
@@ -1073,21 +1093,26 @@ class BrowserCapture {
     this.state = "finishing";
     this.render(this);
     try {
-      await Promise.all([...this.tasks]);
+      if (this.busy() && !await this.settle()) {
+        this.stopReason ||= "network-busy";
+        if (this.closed || this.state !== "finishing") return;
+        // An unsettled capture must not authorize complete detail metadata.
+      }
       if (this.closed || this.state !== "finishing") return;
       const identity = await this.verify();
       if (!identity) { await this.fail("account"); return; }
       const generation = this.generation;
-      const route = this.automatic && this.kind === "Post" &&
-        this.bootstrapGeneration === generation ? identity.route :
-        await this.timed("parseMs", () => this.readBootstrap(identity));
+      // Document identity does not imply immutable bootstrap metadata.
+      const route = await this.timed("parseMs", () => this.readBootstrap(identity));
       if (!route) { await this.fail("scope"); return; }
+      if (this.busy() && !await this.settle()) this.stopReason ||= "network-busy";
       const final = await this.verify();
       if (!final || final.documentId !== identity.documentId) { await this.fail("account"); return; }
       if (generation !== this.generation || route.category !== final.route.category ||
           route.key !== final.route.key || identity.route.category !== route.category ||
           identity.route.key !== route.key) { await this.fail("scope"); return; }
       if (this.closed || this.state !== "finishing") return;
+      if (this.busy()) this.stopReason ||= "network-busy";
       if (!this.user || (!this.observations && !this.hasAvatar())) {
         await this.fail("empty"); return;
       }
