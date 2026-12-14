@@ -161,6 +161,46 @@ class CapturePlan(unittest.TestCase):
             self.c.scope = "another-account"
             self.assertEqual(run(), 0)
 
+    def test_same_size_corruption_cannot_inherit_capture_proof(self):
+        post = photo(11)
+        self.c.stop = None
+        self.c.transfer_seconds = self.c.verify_seconds = 0
+        plan = dict(capture=True, automatic=True, user=USER, kind="Profile",
+                    captured={"Posts:": [post]})
+        with tempfile.TemporaryDirectory() as output, patch(
+            "instagram_capture.refresh_captured", return_value=dict(post, _capture_detail=True)
+        ) as detail, patch("instagram_media.fetch",
+                           side_effect=lambda client, row, path:
+                           Image.new("RGB", (64, 64)).save(path, format="JPEG")) as fetch:
+            root = Path(output).resolve()
+            def run():
+                with archive.closing(archive.database(root)) as db:
+                    writer = archive.Archive(self.c, db, root, plan, (0, 0), False, True)
+                    writer.collection("Posts", "", "Posts")
+                    return writer.detail_hits
+            self.assertEqual(run(), 0)
+            self.assertEqual(run(), 1)
+            target = next(root.rglob("*.jpg"))
+            size = target.stat().st_size
+            target.write_bytes(b"x" * size)
+            self.assertEqual(run(), 0)
+            self.assertEqual(fetch.call_count, 2)
+            self.assertEqual(detail.call_count, 2)
+            with Image.open(target) as im:
+                im.load()
+            self.assertEqual(run(), 1)
+
+    def test_offer_fingerprint_keeps_unknown_url_changes_distinct(self):
+        post = photo(11)
+        original = archive.offer_digest(post)
+        post["user"] = dict(USER, profile_pic_url=CDN + "avatar.jpg")
+        self.assertEqual(original, archive.offer_digest(post))
+        post["image_versions2"]["candidates"][0]["url"] += "?variant=1&sig=a"
+        self.assertNotEqual(original, archive.offer_digest(post))
+        before = archive.offer_digest(post)
+        post["image_versions2"]["candidates"][0]["url"] = CDN + "11.jpg?variant=2&sig=a"
+        self.assertNotEqual(before, archive.offer_digest(post))
+
     def test_lookahead_stops_at_rejection(self):
         self.c.stop = None
         plan = dict(capture=True, automatic=True, user=USER, kind="Profile",

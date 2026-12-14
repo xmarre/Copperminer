@@ -793,7 +793,8 @@ class Storage(unittest.TestCase):
                 db.execute("insert into files values(?,?,?)",
                            ("media:1", target.name, target.stat().st_size))
                 db.execute("insert into verified values(?,?)",
-                           (target.name, json.dumps(info)))
+                           (target.name, json.dumps(dict(info,
+                                file_generation=archive.file_generation(target)))))
             folder = root / "Tagged"
             folder.mkdir()
             instance.store(folder, "Tagged", "", "", item, item, 1)

@@ -440,6 +440,11 @@ def video_measurements(path):
         return {}
 
 
+def file_generation(path):
+    stat = path.stat()
+    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+
+
 def characteristics(path):
     """Read the actual file. Never fill missing measurements from the API."""
     if path.suffix != ".mp4":
@@ -701,4 +706,6 @@ def transfer(client, item, base, minimum, *, verified=None, previous=None):
             client.verify_seconds += time.monotonic() - started
         check(client.stop)
         os.replace(path, dest)
+        if verified is not None:
+            verified["file_generation"] = file_generation(dest)
         return dest

@@ -39,6 +39,8 @@ from instagram_media import (
     needs_upgrade,
     signature,
     transfer,
+    file_generation,
+    inspect_file,
 )
 
 LOCK = threading.Lock()
@@ -269,8 +271,18 @@ def parts(post):
 
 
 def offer_digest(post):
-    return digest(json.dumps({k: v for k, v in post.items() if k != "_capture_detail"},
-                             sort_keys=True, separators=(",", ":")))
+    # Owner avatars are not representations of the post. Keep its identity,
+    # sidecar fields, exact media URLs and candidate order (ties are ordered).
+    def offer(item):
+        out = {k: v for k, v in item.items() if k != "_capture_detail"}
+        if "user" in out:
+            out["user"] = {k: out["user"].get(k) for k in ("pk", "username")}
+        if "carousel_media" in out:
+            out["carousel_media"] = [offer(v) for v in out["carousel_media"]]
+        return out
+
+    return digest("capture-offer-v2:" + json.dumps(
+        offer(post), sort_keys=True, separators=(",", ":")))
 
 
 def selection_digest(post):
@@ -312,6 +324,7 @@ class Archive:
         self.minimum, self.sidecars, self.quick = minimum, sidecars, quick
         self.saved = self.reused = self.skipped = 0
         self.detail_hits = self.detail_requests = 0
+        self.proof_misses = {}
         self.changed_offers = self.selection_changes = 0
         self.detail_seconds = 0.0
         self.browser_lock = threading.Lock()
@@ -356,6 +369,11 @@ class Archive:
             if local_only and not belongs(file, preferred):
                 continue
             info = json.loads(stored) if stored else {}
+            try:
+                generation = file_generation(file)
+            except OSError:
+                continue
+            changed = info.get("file_generation") != generation
             refresh = info.get("video") and (
                 not info.get("inspection_environment")
                 or (incomplete_video(info) and (
@@ -363,18 +381,19 @@ class Archive:
                     or (not info.get("inspector") and inspection_environment() != "none")
                 ))
             )
-            if not stored or refresh:
+            if changed or refresh:
                 try:
+                    if changed:
+                        # Old facts cannot identify the bytes now at this path.
+                        inspect_file(file, file.suffix == ".mp4", False, (0, 0))
                     current = characteristics(file)
+                    if file_generation(file) != generation:
+                        continue
                 except (Error, OSError, ValueError, SyntaxError):
                     continue
-                # Preserve the source fingerprint and any earlier measurements
-                # that a currently unavailable inspector cannot reproduce.
-                # Older index entries did not distinguish unknown HDR from SDR.
-                updated = dict(info) if info.get("inspection_environment") else {
-                    k: v for k, v in info.items() if k in ("source", "fallback_selection")
-                }
+                updated = {} if changed else dict(info)
                 updated.update({k: v for k, v in current.items() if v is not None})
+                updated["file_generation"] = generation
                 if updated != info or not stored:
                     self.db.execute(
                         "insert or replace into verified values(?,?)",
@@ -438,6 +457,9 @@ class Archive:
         )
 
     def reuse(self, existing, base, previous, folder):
+        generation = file_generation(existing)
+        if previous.get("file_generation") != generation:
+            raise Error("Instagram archive file changed during verification.")
         dest = existing if belongs(existing, base) else destination(
             base, existing.suffix, existing, previous, self.c.stop
         )
@@ -458,6 +480,11 @@ class Archive:
                 os.replace(tmp, dest)
             finally:
                 tmp.unlink(missing_ok=True)
+        current = file_generation(existing)
+        target = file_generation(dest)
+        if current[:4] != generation[:4] or target[2] != current[2]:
+            raise Error("Instagram archive file changed during reuse.")
+        previous["file_generation"] = target
         return dest
 
     def store(self, folder, category, key, name, post, item, index):
@@ -547,6 +574,8 @@ class Archive:
                 self.reused += 1
             else:
                 self.saved += 1
+        if verified.get("file_generation") != file_generation(dest):
+            raise Error("Instagram archive file changed during verification.")
         self.db.execute(
             "insert or replace into files values(?,?,?)",
             (identity, str(dest.relative_to(self.root)), dest.stat().st_size),
@@ -642,15 +671,22 @@ class Archive:
         # Only a previous successful detail pass for this viewer, exact
         # normalized offer and local file generation can satisfy quick mode.
         # Keep signed URLs and raw document data out of the archive database.
-        if not self.quick or post.get("_capture_incomplete") or not post.get("code"):
+        def miss(reason):
+            self.proof_misses[reason] = self.proof_misses.get(reason, 0) + 1
             return False
+        if not self.quick:
+            return miss("disabled")
+        if post.get("_capture_incomplete") or not post.get("code"):
+            return miss("incomplete-offer")
         row = self.db.execute("select offer,files from capture_proofs where scope=? and pid=?",
                               (self.c.scope, pk(post))).fetchone()
-        if not row or row[0] != offer_digest(post):
-            return False
+        if not row:
+            return miss("no-proof")
+        if row[0] != offer_digest(post):
+            return miss("offer-changed")
         members = json.loads(row[1])
         if [m[0] for m in members] != [pk(i) for i in parts(post)]:
-            return False
+            return miss("members-changed")
         for i, (mid, path, size, stamp, facts) in enumerate(members, 1):
             file = self.root / path
             base = folder / f"{pk(post)}_{i:02}_{mid}"
@@ -658,17 +694,18 @@ class Archive:
                     or not file.is_file() or file.stat().st_size != size
                     or file.stat().st_mtime_ns != stamp
                     or (self.sidecars and not file.with_suffix(".json").is_file())):
-                return False
+                return miss("file-changed")
             verified = self.db.execute(
                 "select facts from files join verified using(path) where id=? and path=? and size=?",
                 ("media:" + mid, path, size)).fetchone()
             if not verified or digest(verified[0]) != facts:
-                return False
+                return miss("facts-changed")
             info = json.loads(verified[0])
-            if (self.filtered(info) or info.get("fallback_selection")
+            if (info.get("file_generation") != file_generation(file) or
+                    not info.get("source") or self.filtered(info) or info.get("fallback_selection")
                     or (info.get("video") and (incomplete_video(info)
                         or info.get("inspection_environment") != inspection_environment()))):
-                return False
+                return miss("verification-ineligible")
         return len(members)
 
     def prepared(self, batch, category, key, name, user):
@@ -801,7 +838,10 @@ class Archive:
                 path = str(dest.relative_to(self.root))
                 facts = self.db.execute("select facts from verified where path=?", (path,)).fetchone()
                 stat = dest.stat()
-                proof.append([pk(item), path, stat.st_size, stat.st_mtime_ns, digest(facts[0])])
+                info = json.loads(facts[0])
+                if (info.get("source") and not info.get("fallback_selection") and
+                        info.get("file_generation") == file_generation(dest)):
+                    proof.append([pk(item), path, stat.st_size, stat.st_mtime_ns, digest(facts[0])])
         if record and len(proof) == len(items):
             with self.db:
                 self.db.execute("insert or replace into capture_proofs values(?,?,?,?)",
@@ -949,6 +989,7 @@ def download(
                     log(f"Detail and refresh requests={archive.detail_requests}, "
                         f"changed metadata={archive.changed_offers}, changed selections={archive.selection_changes}, "
                         f"archive hits={archive.detail_hits}, "
+                        f"archive misses={json.dumps(archive.proof_misses, sort_keys=True)}, "
                         f"browser={archive.detail_seconds:.3f}s, transfer={c.transfer_seconds:.3f}s, "
                         f"verification={c.verify_seconds:.3f}s.")
                 if failed:
