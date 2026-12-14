@@ -318,6 +318,17 @@ class BrowserCaptureIntegration(unittest.TestCase):
                         requests_seen.append(path)
                         r.fulfill(status=404, content_type="application/json", body="{}")
 
+                # Never contact an external service in a controlled fixture.
+                # Register the restrictive default before the specific route.
+                def reject_external(r):
+                    from urllib.parse import urlsplit
+                    url = urlsplit(r.request.url)
+                    if url.scheme not in ("http", "https") or url.hostname == "127.0.0.1":
+                        r.continue_()
+                    else:
+                        r.abort()
+
+                context.route("**/*", reject_external)
                 context.route("https://www.instagram.com/**", route)
                 context.add_cookies([
                     {"name": "sessionid", "value": "fixture-only", "domain": ".instagram.com",
@@ -401,7 +412,7 @@ class BrowserCaptureIntegration(unittest.TestCase):
         bridge.disconnect()
         self.addCleanup(bridge.disconnect)
         extension = Path(__file__).resolve().parents[1] / "browser_extension"
-        logs, requests_seen, navigation = [], [], []
+        logs, requests_seen, navigation, unexpected = [], [], [], []
         stop = threading.Event()
         bootstrap = {"define": [
             ["PolarisViewer", [], {"id": "9", "data": {"id": "9"}}, 1],
@@ -474,6 +485,10 @@ class BrowserCaptureIntegration(unittest.TestCase):
                     path = urlsplit(r.request.url).path
                     if path == "/api/graphql":
                         name = r.request.post_data
+                        if name not in feed:
+                            unexpected.append("unknown metadata request")
+                            r.abort()
+                            return
                         requests_seen.append(name)
                         if name == "next":
                             # Longer than the old idle threshold and the old
@@ -486,7 +501,8 @@ class BrowserCaptureIntegration(unittest.TestCase):
                         return
                     if path == "/redirected/reels/":
                         navigation.append(path)
-                        r.fulfill(status=302, headers={"Location": api.WEB + "redirected/"})
+                        r.fulfill(status=200, content_type="text/html",
+                                  body="<script>location.replace('/redirected/')</script>")
                         return
                     if path == "/stories/highlights/73/":
                         navigation.append(path)
@@ -765,12 +781,20 @@ class BrowserCaptureIntegration(unittest.TestCase):
                         future = pool.submit(archive.discover, api.WEB + "redirected/",
                                              logs.append, stop, bridge.CAPTURE_SOURCE)
                         wait_for(future.done)
-                        redirected = future.result()["_instagram"]
+                        try:
+                            redirected = future.result()["_instagram"]
+                        except Exception:
+                            print("Redirect failure diagnostics:", [
+                                s for s in logs[-12:] if s.startswith("Capture diagnostics:")
+                            ], navigation[-8:], flush=True)
+                            raise
                         self.assertEqual([x["pk"] for x in redirected["captured"]["Posts:"]], ["911"])
                         self.assertEqual([x["pk"] for x in redirected["captured"]["Tagged:"]], ["912"])
                         self.assertIn("/redirected/reels/", navigation)
                         self.assertIn("/redirected/tagged/", navigation)
                         self.assertTrue(any("Reels: redirected" in s for s in logs))
+                        self.assertFalse(unexpected)
+                        self.assertGreaterEqual(requests_seen.count("redirected"), 2)
                         redirected["captured"].close()
                         # Stop a live scan after records arrived; the
                         # connection and already verified entries survive.
