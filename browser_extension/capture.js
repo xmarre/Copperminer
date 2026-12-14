@@ -1009,9 +1009,11 @@ class BrowserCapture {
       target: {tabId: this.target.tabId, documentIds: [identity.documentId]},
       args: [scroll, this.automatic],
       func: (move, automatic) => {
-        // The ownership check precedes dispatch; visibility also protects
-        // a mutation that was already dispatched when activation occurred.
-        if (automatic && !document.hidden) return {revoked: true};
+        // Tab selection is enforced by the owner and tabs.get above.
+        // A dispatched script must also stop if the document has gained
+        // interactive focus before mutation. Visibility alone is not
+        // equivalent to selection (e.g. headless renderers).
+        if (automatic && document.hasFocus()) return {revoked: true};
         const main = document.querySelector("main,[role=main]");
         let root = document.scrollingElement;
         if (!root || !main) return null;

@@ -651,7 +651,7 @@ class BrowserCaptureIntegration(unittest.TestCase):
                         wait_for(lambda: "initial" in requests_seen)
                         # Playwright emulates focus for every main-frame page.
                         # Disable this override on the extension's worker,
-                        # so its visibility reflects actual tab activation.
+                        # so its focus reflects actual tab activation.
                         wait_for(lambda: any(page.url == ROOT for page in context.pages), 5)
                         capture_page = next(page for page in context.pages if page.url == ROOT)
                         focus_session = context.new_cdp_session(capture_page)
@@ -666,7 +666,7 @@ class BrowserCaptureIntegration(unittest.TestCase):
                             "document.activeElement === document.querySelector('input') && !document.hidden"
                         )
                         foreground.keyboard.type("keep this text")
-                        capture_page.wait_for_function("document.hidden && !document.hasFocus()", timeout=5000)
+                        capture_page.wait_for_function("!document.hasFocus()", timeout=5000)
                         wait_for(lambda: helper.evaluate("activations.length") == 1, 5)
                         helper.evaluate("activations.length = 0")
                         # From here, no browser clicks, scrolls or navigation
