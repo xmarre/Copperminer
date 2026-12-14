@@ -6,6 +6,8 @@ import os
 import re
 import sqlite3
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -61,9 +63,12 @@ def job(source, log, stop, polite):
         check(stop)
     try:
         check(stop)
+        started = time.monotonic()
         client = Client(source, log, stop, polite)
         try:
             client.validate()
+            if client.capture_mode is True:
+                log(f"Browser connection and account check: {time.monotonic() - started:.3f}s")
             yield client
         finally:
             client.close()
@@ -263,6 +268,11 @@ def parts(post):
     return [post]
 
 
+def offer_digest(post):
+    return digest(json.dumps({k: v for k, v in post.items() if k != "_capture_detail"},
+                             sort_keys=True, separators=(",", ":")))
+
+
 def database(root):
     root.mkdir(exist_ok=True, parents=True)
     db = sqlite3.connect(root / ".instagram.sqlite3")
@@ -276,6 +286,8 @@ def database(root):
       CREATE INDEX IF NOT EXISTS by_media ON files(id);
       CREATE TABLE IF NOT EXISTS scans(id TEXT PRIMARY KEY, head TEXT);
       CREATE TABLE IF NOT EXISTS posts(scope TEXT, pid TEXT, members TEXT, PRIMARY KEY(scope,pid));
+      CREATE TABLE IF NOT EXISTS capture_proofs(scope TEXT, pid TEXT, offer TEXT, files TEXT,
+        PRIMARY KEY(scope,pid));
       CREATE TABLE IF NOT EXISTS verified(path TEXT PRIMARY KEY, facts TEXT NOT NULL);
 
     """)
@@ -295,6 +307,10 @@ class Archive:
         self.c, self.db, self.root, self.plan = client, db, root, plan
         self.minimum, self.sidecars, self.quick = minimum, sidecars, quick
         self.saved = self.reused = self.skipped = 0
+        self.detail_hits = self.detail_requests = self.changed_offers = 0
+        self.detail_seconds = 0.0
+        self.browser_lock = threading.Lock()
+        self.blocked = None
 
     def folder(self, user, category, key, name):
         def stable(identity, suggested):
@@ -484,10 +500,9 @@ class Archive:
             except Expired:
                 self.c.log("Refreshing expired media URL.")
                 if self.plan.get("capture"):
-                    from instagram_capture import refresh_captured
                     if not self.plan.get("automatic"):
                         raise Error("Captured media URL expired. Enable automatic navigation or capture the target again.") from None
-                    fresh = refresh_captured(self.c, self.plan, category, key, post)
+                    fresh = self.acquire(category, key, post)
                 elif category in ("Stories", "Highlights"):
                     reel = (
                         "highlight:" + key
@@ -564,6 +579,8 @@ class Archive:
             finally:
                 tmp.unlink(missing_ok=True)
 
+        return dest
+
     def picture(self):
         user = self.plan["user"]
         if self.c.viewer:
@@ -598,7 +615,92 @@ class Archive:
         else:
             yield from self.c.pages(p["user"], category)
 
-    def entry(self, post, category, key, name, user, sync):
+    def acquire(self, category, key, post):
+        from instagram_capture import refresh_captured
+        # A foreground expired-URL refresh shares the single bridge with
+        # lookahead. A rejected request invalidates queued browser work.
+        with self.browser_lock:
+            if self.blocked:
+                raise self.blocked
+            check(self.c.stop)
+            start = time.monotonic()
+            self.detail_requests += 1
+            try:
+                return refresh_captured(self.c, self.plan, category, key, post)
+            except Intervention as exc:
+                self.blocked = exc
+                raise
+            finally:
+                self.detail_seconds += time.monotonic() - start
+
+    def proof(self, post, folder):
+        # Only a previous successful detail pass for this viewer, exact
+        # normalized offer and local file generation can satisfy quick mode.
+        # Keep signed URLs and raw document data out of the archive database.
+        if not self.quick or post.get("_capture_incomplete"):
+            return False
+        row = self.db.execute("select offer,files from capture_proofs where scope=? and pid=?",
+                              (self.c.scope, pk(post))).fetchone()
+        if not row or row[0] != offer_digest(post):
+            return False
+        members = json.loads(row[1])
+        if [m[0] for m in members] != [pk(i) for i in parts(post)]:
+            return False
+        for i, (mid, path, size, stamp, facts) in enumerate(members, 1):
+            file = self.root / path
+            base = folder / f"{pk(post)}_{i:02}_{mid}"
+            if (not file.resolve().is_relative_to(self.root) or not belongs(file, base)
+                    or not file.is_file() or file.stat().st_size != size
+                    or file.stat().st_mtime_ns != stamp
+                    or (self.sidecars and not file.with_suffix(".json").is_file())):
+                return False
+            verified = self.db.execute(
+                "select facts from files join verified using(path) where id=? and path=? and size=?",
+                ("media:" + mid, path, size)).fetchone()
+            if not verified or digest(verified[0]) != facts:
+                return False
+            info = json.loads(verified[0])
+            if (self.filtered(info) or info.get("fallback_selection")
+                    or (info.get("video") and (incomplete_video(info)
+                        or info.get("inspection_environment") != inspection_environment()))):
+                return False
+        self.reused += len(members)
+        self.detail_hits += 1
+        return True
+
+    def prepared(self, batch, category, key, name, user):
+        if not (self.plan.get("capture") and self.plan.get("automatic")
+                and category in ("Posts", "Reels", "Tagged")):
+            for post in batch:
+                yield post, None
+            return
+        folder = self.folder(user, category, key, name)
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="ig-detail") as pool:
+            def submit(post):
+                check(self.c.stop)
+                if post.get("_capture_detail") and not post.get("_capture_incomplete"):
+                    return None
+                if self.proof(post, folder):
+                    return "archived"
+                return pool.submit(self.acquire, category, key, post)
+
+            pending = None
+            for post in batch:
+                if pending:
+                    previous, task = pending
+                    if task and task != "archived":
+                        # Do not schedule past an account or service rejection.
+                        error = task.exception()
+                        if isinstance(error, Intervention):
+                            raise error
+                    pending = post, submit(post)
+                    yield previous, task
+                else:
+                    pending = post, submit(post)
+            if pending:
+                yield pending
+
+    def entry(self, post, category, key, name, user, sync, task=None):
         pid = pk(post)
         folder = self.folder(user or post.get("user"), category, key, name)
         public = sync and not self.c.viewer
@@ -648,17 +750,17 @@ class Archive:
             ):
                 post = self.c.post(post["code"])
         detail_failure = False
-        if (self.plan.get("capture") and self.plan.get("automatic")
-                and category in ("Posts", "Reels", "Tagged") and not post.get("_capture_detail")):
-            from instagram_capture import refresh_captured
+        original = post
+        if task is not None:
             from instagram_capture_index import merge_media
             from instagram_api import Unavailable
             try:
-                fresh = refresh_captured(self.c, self.plan, category, key, post)
+                fresh = task.result()
                 post = merge_media(post, fresh)
+                self.changed_offers += int(offer_digest(post) != offer_digest(original))
                 from instagram_capture_index import CaptureIndex
                 index_store = self.plan["captured"]
-                if isinstance(index_store, CaptureIndex):
+                if isinstance(index_store, CaptureIndex) and post.get("_capture_detail"):
                     index_store.update_detail(category + ":" + key, post)
             except Unavailable:
                 if post.get("_capture_incomplete"):
@@ -671,9 +773,22 @@ class Archive:
             raise Error("Incomplete captured media. Enable automatic navigation to resolve it.")
         items = parts(post)
         before = self.skipped
+        proof = []
+        record = (task is not None and not detail_failure and post.get("_capture_detail")
+                  and not original.get("_capture_incomplete")
+                  and [pk(i) for i in parts(original)] == [pk(i) for i in items])
         for i, item in enumerate(items, 1):
             check(self.c.stop)
-            self.store(folder, category, key, name, post, item, i)
+            dest = self.store(folder, category, key, name, post, item, i)
+            if record and dest:
+                path = str(dest.relative_to(self.root))
+                facts = self.db.execute("select facts from verified where path=?", (path,)).fetchone()
+                stat = dest.stat()
+                proof.append([pk(item), path, stat.st_size, stat.st_mtime_ns, digest(facts[0])])
+        if record and len(proof) == len(items):
+            with self.db:
+                self.db.execute("insert or replace into capture_proofs values(?,?,?,?)",
+                                (self.c.scope, pid, offer_digest(original), json.dumps(proof)))
         if detail_failure:
             raise Error("Detail acquisition incomplete; available representation retained.")
         if public and before == self.skipped:
@@ -720,7 +835,7 @@ class Archive:
         count = 0
         failures = 0
         for batch in self.batches(category, key):
-            for post in batch:
+            for post, task in self.prepared(batch, category, key, name, user):
                 check(c.stop)
                 pid = pk(post)
                 if not captured_index:
@@ -729,7 +844,8 @@ class Archive:
                     seen.add(pid)
                 count += 1
                 try:
-                    self.entry(post, category, key, name, user, sync)
+                    if task != "archived":
+                        self.entry(post, category, key, name, user, sync, task)
                 except Intervention:
                     raise
                 except Error as exc:
@@ -808,6 +924,11 @@ def download(
                     except Error as e:
                         log(f"{args[0]} incomplete. {e}")
                         failed += 1
+                if plan.get("capture"):
+                    log(f"Detail and refresh requests={archive.detail_requests}, "
+                        f"changed offers={archive.changed_offers}, archive hits={archive.detail_hits}, "
+                        f"browser={archive.detail_seconds:.3f}s, transfer={c.transfer_seconds:.3f}s, "
+                        f"verification={c.verify_seconds:.3f}s.")
                 if failed:
                     raise Error(
                         f"{failed} Instagram collections incomplete. Completed files retained."

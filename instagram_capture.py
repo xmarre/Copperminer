@@ -103,6 +103,7 @@ def discover_capture(c, url, kind, value, detail):
         if isinstance(coverage, dict):
             for handle, status in coverage.items():
                 if isinstance(handle, str) and re.fullmatch(r"(?:Posts|Reels|Tagged|Stories|Highlights):[0-9]*", handle) and status in (
+                        "redirected", "navigation-timeout", "no-response", "no-matching-metadata",
                         "visible-end", "pagination-end", "pagination-stalled", "page-observed", "no-main", "network-busy", "scroll-stalled", "memory-limit", "time-limit", "unavailable", "access-limited"):
                     c.log(f"Browser scan {handle.rstrip(':')}: {status}.")
         if snapshot.get("stopReason") in ("memory-limit", "time-limit", "scope", "navigation", "unavailable", "cancelled"):

@@ -459,13 +459,13 @@ class BrowserCapture {
     this.detail = request.params.detail || "";
     this.identity = identity;
     this.render = render;
-    this.target = {tabId: connection.tab};
+    this.target = {tabId: this.automatic ? connection.workerId : connection.tab};
     this.state = "ready";
     this.reason = "";
     this.records = new Map();
     this.observations = 0;
     this.uniqueCount = 0;
-    this.stats = {responses: 0, bodies: 0, roots: 0, candidates: 0, normalized: 0, bootstrap: 0};
+    this.stats = {attachments: 0, navigations: 0, navigationMs: 0, settleMs: 0, parseMs: 0, responses: 0, bodies: 0, roots: 0, candidates: 0, normalized: 0, bootstrap: 0};
     this.pending = new Map();
     this.inflight = new Map();
     this.pagination = new Map();
@@ -494,12 +494,22 @@ class BrowserCapture {
     catch { return false; }
   }
 
-  async verify() {
+  verify() {
+    // Coalesce simultaneous response checks only within the same loader.
+    if (this.checking?.generation === this.generation) return this.checking.promise;
+    const check = {generation: this.generation, promise: this.verifyDocument()};
+    this.checking = check;
+    return check.promise.finally(() => {
+      if (this.checking === check) this.checking = null;
+    });
+  }
+
+  async verifyDocument() {
     try {
       if (this.closed || this.c.closed) return null;
       const tab = await chrome.tabs.get(this.target.tabId);
       const route = captureRoute(this, tab.url);
-      if (!route || tab.incognito) return null;
+      if (!route || tab.incognito || (this.automatic && (tab.active || this.c.workerId !== tab.id))) return null;
       const identity = await this.identity(this.c, this.viewer);
       if (this.closed || this.c.closed) return null;
       if (identity && (identity.changed || identity.viewer !== this.viewer)) {
@@ -515,37 +525,47 @@ class BrowserCapture {
     this.starting = true;
     this.render(this);
     try {
-      if (this.automatic) {
-        const initial = await this.identity(this.c, this.viewer);
-        if (!initial || initial.viewer !== this.viewer) throw new Error("account");
-      } else if (!(await this.verify())) throw new Error("account");
+      if (!this.automatic && !(await this.verify())) throw new Error("account");
       if (this.closed || this.c.closed || this.state !== "ready") return;
       chrome.debugger.onEvent.addListener(this.event);
       chrome.debugger.onDetach.addListener(this.detached);
-      this.port = chrome.runtime.connect({name: "copperminer-capture"});
-      this.attachPromise = new Promise((resolve, reject) => {
-        const port = this.port;
-        const timeout = setTimeout(() => reject(new Error("debugger")), 10000);
-        const listener = msg => {
-          if (msg.type !== "attached" && msg.type !== "failed") return;
-          clearTimeout(timeout);
-          port.onMessage.removeListener(listener);
-          if (msg.type === "attached") resolve();
-          else reject(new Error("debugger"));
-        };
-        port.onMessage.addListener(listener);
-        port.onDisconnect.addListener(() => {
-          clearTimeout(timeout);
-          reject(new Error("debugger"));
-          if (["recording", "finishing"].includes(this.state) && this.port === port)
-            void this.fail("debugger");
+      const previous = this.c.parked;
+      const reused = previous?.attached && previous.target.tabId === this.target.tabId;
+      if (reused) {
+        clearTimeout(previous.expiry);
+        this.c.parked = null;
+        this.port = previous.port;
+        previous.port = null;
+        await previous.dispose();
+      } else {
+        await releaseDebugger(this.c);
+        if (this.closed || this.c.closed) return;
+        this.stats.attachments++;
+        this.port = chrome.runtime.connect({name: "copperminer-capture"});
+        this.attachPromise = new Promise((resolve, reject) => {
+          const port = this.port;
+          const timeout = setTimeout(() => reject(new Error("debugger")), 10000);
+          const listener = msg => {
+            if (msg.type !== "attached" && msg.type !== "failed") return;
+            clearTimeout(timeout);
+            port.onMessage.removeListener(listener);
+            if (msg.type === "attached") resolve();
+            else reject(new Error("debugger"));
+          };
+          port.onMessage.addListener(listener);
+          port.onDisconnect.addListener(() => {
+            clearTimeout(timeout);
+            reject(new Error("debugger"));
+            if (["recording", "finishing"].includes(this.state) && this.port === port)
+              void this.fail("debugger");
+          });
+          port.postMessage({type: "attach", automatic: this.automatic, tabId: this.target.tabId});
         });
-        port.postMessage({type: "attach", tabId: this.target.tabId});
-      });
-      await this.attachPromise;
+        await this.attachPromise;
+      }
       this.attached = true;
       if (this.closed || this.c.closed || this.state !== "ready") { await this.detach(); return; }
-      await chrome.debugger.sendCommand(this.target, "Page.enable");
+      if (!reused) await chrome.debugger.sendCommand(this.target, "Page.enable");
       if (this.closed || this.c.closed || this.state !== "ready") { await this.detach(); return; }
       const tree = await chrome.debugger.sendCommand(this.target, "Page.getFrameTree");
       if (this.closed || this.c.closed || this.state !== "ready") { await this.detach(); return; }
@@ -553,7 +573,7 @@ class BrowserCapture {
       this.loader = tree.frameTree.frame.loaderId;
       this.route = this.automatic ? null : captureRoute(this, tree.frameTree.frame.url);
       if (!this.automatic && !this.route) throw new Error("scope");
-      await chrome.debugger.sendCommand(this.target, "Network.enable", {
+      if (!reused) await chrome.debugger.sendCommand(this.target, "Network.enable", {
         maxTotalBufferSize: 24 * 1024 * 1024,
         maxResourceBufferSize: CAPTURE_MAX_BODY,
       });
@@ -571,6 +591,8 @@ class BrowserCapture {
 
   onEvent(method, p) {
     if (!["recording", "finishing"].includes(this.state) || this.closed || this.c.closed) return;
+    if (method === "Page.loadEventFired" || method === "Network.loadingFinished" ||
+        method === "Network.loadingFailed") this.wake?.();
     if (method === "Page.frameNavigated" && !p.frame.parentId) {
       this.generation++;
       this.pending.clear();
@@ -581,13 +603,15 @@ class BrowserCapture {
       this.frame = p.frame.id;
       this.loader = p.frame.loaderId;
       this.route = captureRoute(this, p.frame.url);
-      if (!this.route) void this.fail("scope");
+      if (!this.route) void this.fail(/\/(?:accounts\/login|challenge|checkpoint|two_factor)(?:\/|$)/.test(p.frame.url)
+        ? "rejected" : "scope");
     } else if (method === "Page.navigatedWithinDocument" && p.frameId === this.frame) {
       this.generation++;
       this.pending.clear();
       this.inflight.clear();
       this.route = captureRoute(this, p.url);
-      if (!this.route) void this.fail("scope");
+      if (!this.route) void this.fail(/\/(?:accounts\/login|challenge|checkpoint|two_factor)(?:\/|$)/.test(p.url)
+        ? "rejected" : "scope");
     } else if (this.state !== "recording") {
       return;
     } else if (method === "Network.requestWillBeSent") {
@@ -628,7 +652,10 @@ class BrowserCapture {
       if (this.tasks.size >= 32) { void this.fail("limit"); return; }
       const task = this.consume(p.requestId, record);
       this.tasks.add(task);
-      void task.finally(() => this.tasks.delete(task));
+      void task.finally(() => {
+        this.tasks.delete(task);
+        this.wake?.();
+      });
     }
   }
 
@@ -662,6 +689,7 @@ class BrowserCapture {
           current.route.category !== record.route.category || current.route.key !== record.route.key ||
           record.generation !== this.generation || this.closed ||
           !["recording", "finishing"].includes(this.state)) return;
+      const started = performance.now();
       this.stats.bodies++;
       for (const root of captureParse(text)) {
         this.stats.roots++;
@@ -676,6 +704,7 @@ class BrowserCapture {
             if (this.accepting(record.generation)) this.acceptProfile(user, unavailable);
           }, record.generation);
       }
+      this.stats.parseMs += Math.round(performance.now() - started);
       this.render(this);
     } catch (e) {
       if (e.message === "limit" || e.message === "conflict") void this.fail(e.message);
@@ -746,7 +775,15 @@ class BrowserCapture {
   }
 
   async delay(ms) {
-    await new Promise(resolve => setTimeout(resolve, ms));
+    await new Promise(resolve => {
+      const wake = () => {
+        clearTimeout(timeout);
+        this.wake = null;
+        resolve();
+      };
+      const timeout = setTimeout(wake, ms);
+      this.wake = wake;
+    });
     return this.active();
   }
 
@@ -801,9 +838,10 @@ class BrowserCapture {
     this.pending.clear();
     this.inflight.clear();
     this.pagination.delete(expected.category + ":" + expected.key);
-    // Keep the browsing tab visible so the site's normal layout and
-    // lazy-loaded collections can run. This does not change window focus.
-    await chrome.tabs.update(this.target.tabId, {url, active: true});
+    const tab = await chrome.tabs.get(this.target.tabId);
+    if (!this.active() || tab.active || this.c.workerId !== tab.id) throw new Error("worker");
+    this.stats.navigations++;
+    await chrome.tabs.update(tab.id, {url});
     const deadline = Date.now() + 30000;
     while (this.active() && Date.now() < deadline) {
       const tab = await chrome.tabs.get(this.target.tabId);
@@ -813,11 +851,19 @@ class BrowserCapture {
         if (identity) {
           if (identity.route.category !== expected.category || identity.route.key !== expected.key)
             throw new Error("scope");
-          this.c.documentId = identity.documentId;
+          if (this.kind === "Post") {
+            await chrome.scripting.executeScript({
+              target: {tabId: this.target.tabId, documentIds: [identity.documentId]},
+              func: () => {
+                if (!document.hidden) return;
+                for (const media of document.querySelectorAll("video,audio")) media.pause();
+              },
+            });
+          }
           return identity;
         }
       }
-      await this.delay(250);
+      await this.delay(500);
     }
     throw new Error("navigation");
   }
@@ -856,7 +902,17 @@ class BrowserCapture {
     return results[0].result;
   }
 
-  async settle() {
+  async timed(field, operation) {
+    const start = performance.now();
+    try { return await operation(); }
+    finally { this.stats[field] += Math.round(performance.now() - start); }
+  }
+
+  settle() {
+    return this.timed("settleMs", () => this.waitQuiet());
+  }
+
+  async waitQuiet() {
     // Network responses remain bound to the current loader and account.
     // Wait for pending media responses before moving to another collection.
     const deadline = Date.now() + 20000;
@@ -867,18 +923,21 @@ class BrowserCapture {
         last = this.stats.responses;
         quiet = Date.now();
       }
-      if (Date.now() - quiet >= 1600) return true;
-      await this.delay(250);
+      const remaining = 1600 - (Date.now() - quiet);
+      if (remaining <= 0) return true;
+      await this.delay(remaining);
     }
     return false;
   }
 
   async scanPage(url, scrolling) {
-    const identity = await this.navigate(url);
+    const before = this.observations, responses = this.stats.responses;
+    const identity = await this.timed("navigationMs", () => this.navigate(url));
     const route = identity.route;
     const key = route.category + ":" + route.key;
     if (!await this.settle()) { this.coverage[key] = "network-busy"; return []; }
-    if (!await this.readBootstrap(identity)) throw new Error("scope");
+    if (!await this.timed("parseMs", () => this.readBootstrap(identity))) throw new Error("scope");
+    this.bootstrapGeneration = this.generation;
     const links = new Set();
     let stable = 0, signature = "", stalled = 0;
     while (this.active()) {
@@ -901,14 +960,16 @@ class BrowserCapture {
       stable = page.bottom ? stalled : 0;
       signature = now;
       this.render(this);
-      if (!scrolling || this.privateUnavailable ||
+      if (!scrolling || this.privateUnavailable || (stable >= 1 && this.pagination.get(key) === false) ||
           stable >= (this.pagination.get(key) === true ? 8 : 3) || stalled >= 10) {
         this.coverage[key] = this.privateUnavailable ? "access-limited" : scrolling ?
           (stalled >= 10 && !page.bottom ? "scroll-stalled" : this.pagination.get(key) === true ? "pagination-stalled" :
             this.pagination.get(key) === false ? "pagination-end" : "visible-end") : "page-observed";
+        if (this.observations === before && !this.privateUnavailable &&
+            !this.pagination.has(key) && this.coverage[key] !== "scroll-stalled")
+          this.coverage[key] = this.stats.responses > responses ? "no-matching-metadata" : "no-response";
         return [...links];
       }
-      if (!await this.delay(1000)) return [...links];
       if (!await this.settle()) { this.coverage[key] = "network-busy"; return [...links]; }
     }
     return [...links];
@@ -918,8 +979,20 @@ class BrowserCapture {
     try {
       return await this.scanPage(url, scrolling);
     } catch (e) {
-      if (e.message !== "unavailable") throw e;
       const route = captureRoute(this, url);
+      if (route && this.kind === "Profile" && !this.detail &&
+          route.category !== "Posts" && ["scope", "navigation"].includes(e.message) && this.active()) {
+        // A missing secondary tab can redirect to the profile. Never
+        // continue through login, challenge or an unrelated document.
+        const current = await this.verify();
+        if (current && !this.inflight.size && !this.pending.size && !this.tasks.size &&
+            (current.route.category === "Posts" || current.route.category === route.category)) {
+          this.coverage[route.category + ":" + route.key] =
+            e.message === "scope" ? "redirected" : "navigation-timeout";
+          return [];
+        }
+      }
+      if (e.message !== "unavailable") throw e;
       if (route) this.coverage[route.category + ":" + route.key] = "unavailable";
       // Continue only if this ordinary 404/410 document still identifies
       // the same viewer. Otherwise stop and retain earlier verified rows.
@@ -994,7 +1067,8 @@ class BrowserCapture {
       const identity = await this.verify();
       if (!identity) { await this.fail("account"); return; }
       const generation = this.generation;
-      const route = await this.readBootstrap(identity);
+      const route = this.automatic && this.bootstrapGeneration === generation ? identity.route :
+        await this.timed("parseMs", () => this.readBootstrap(identity));
       if (!route) { await this.fail("scope"); return; }
       const final = await this.verify();
       if (!final || final.documentId !== identity.documentId) { await this.fail("account"); return; }
@@ -1005,11 +1079,16 @@ class BrowserCapture {
       if (!this.user || (!this.observations && !this.hasAvatar())) {
         await this.fail("empty"); return;
       }
-      this.c.documentId = final.documentId;
+      if (!this.automatic) this.c.documentId = final.documentId;
       const snapshot = {state: "finished", viewer: this.viewer, user: this.user,
         automatic: this.automatic, stats: {...this.stats}, coverage: {...this.coverage},
         stopReason: this.stopReason};
-      await this.detach();
+      if (this.automatic && this.kind === "Post" && this.attached) {
+        this.c.parked = this;
+        this.expiry = setTimeout(() => {
+          if (this.c.parked === this) void releaseDebugger(this.c);
+        }, 15000);
+      } else await this.detach();
       if (this.closed || this.c.closed || this.state !== "finishing") return;
       this.snapshot = {...snapshot, records: this.drain()};
       this.state = "finished";
@@ -1027,6 +1106,7 @@ class BrowserCapture {
   async detachImpl() {
     chrome.debugger.onEvent.removeListener(this.event);
     chrome.debugger.onDetach.removeListener(this.detached);
+    this.wake?.();
     this.pending.clear();
     this.inflight.clear();
     this.attached = false;
@@ -1051,6 +1131,15 @@ class BrowserCapture {
         port.onDisconnect.addListener(finish);
         try { port.postMessage({type: "detach"}); } catch { finish(); }
       });
+      // Release the renderer, decoders and any pending site requests
+      // between jobs without closing and recreating the worker tab.
+      if (this.automatic && !this.c.closed && this.c.workerId === this.target.tabId) {
+        try {
+          const tab = await chrome.tabs.get(this.target.tabId);
+          if (!tab.active && this.c.workerId === tab.id && !this.c.closed)
+            await chrome.tabs.update(tab.id, {url: "about:blank"});
+        } catch {}
+      }
     }
   }
 
@@ -1084,7 +1173,7 @@ class BrowserCapture {
       this.render(this);
       return;
     }
-    if (identity?.documentId) this.c.documentId = identity.documentId;
+    if (!this.automatic && identity?.documentId) this.c.documentId = identity.documentId;
     await this.detach();
     if (this.closed || this.c.closed || this.state !== "stopping") return;
     this.snapshot = {state: "finished", viewer: this.viewer, user: this.user,

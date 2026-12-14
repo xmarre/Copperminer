@@ -37,7 +37,9 @@ chrome.runtime.onConnect.addListener(port => {
     try {
       const tab = await chrome.tabs.get(msg.tabId);
       if (closed || lease || leases.has(msg.tabId) || tab.incognito ||
-          new URL(tab.url).origin !== "https://www.instagram.com") throw new Error();
+          (msg.automatic ? tab.active || !workers.has(msg.tabId) ||
+            workers.get(msg.tabId) !== port.sender.documentId :
+            new URL(tab.url).origin !== "https://www.instagram.com")) throw new Error();
       const current = {tabId: msg.tabId};
       lease = current;
       leases.set(msg.tabId, current);
@@ -50,4 +52,45 @@ chrome.runtime.onConnect.addListener(port => {
       if (!closed) try { port.postMessage({type: "failed"}); } catch {}
     }
   });
+});
+
+// A separate port owns the tab even while there is no debugger attached.
+// Closing the connection page also releases an in-progress creation.
+const workers = new Map();
+chrome.runtime.onConnect.addListener(port => {
+  if (port.name !== "copperminer-worker" ||
+      port.sender?.url !== chrome.runtime.getURL("connect.html")) return;
+  let closed = false, id;
+  function release(remove) {
+    closed = true;
+    if (id === undefined) return;
+    workers.delete(id);
+    chrome.tabs.onActivated.removeListener(activated);
+    chrome.tabs.onRemoved.removeListener(removed);
+    if (remove) void chrome.tabs.remove(id).catch(() => {});
+    id = undefined;
+  }
+  function activated(info) {
+    if (info.tabId === id) {
+      // The user took control. Never close or navigate this tab again.
+      release(false);
+      port.disconnect();
+    }
+  }
+  function removed(tabId) {
+    if (tabId === id) { release(false); port.disconnect(); }
+  }
+  port.onDisconnect.addListener(() => release(true));
+  port.onMessage.addListener(() => {}); // Connection heartbeat.
+  void (async () => {
+    const tab = await chrome.tabs.create({windowId: port.sender.tab.windowId,
+      url: "about:blank", active: false});
+    id = tab.id;
+    if (closed || tab.incognito || tab.active) throw new Error();
+    workers.set(id, port.sender.documentId);
+    chrome.tabs.onActivated.addListener(activated);
+    chrome.tabs.onRemoved.addListener(removed);
+    await chrome.tabs.update(id, {muted: true});
+    if (!closed) port.postMessage({id});
+  })().catch(() => { release(true); port.disconnect(); });
 });
