@@ -6,6 +6,7 @@ import os
 import shutil
 import struct
 import subprocess
+import time
 from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
@@ -657,12 +658,17 @@ def transfer(client, item, base, minimum, *, verified=None, previous=None):
             or item.get("video_dash_manifest")
             or item.get("video_url")
         )
+        started = time.monotonic()
         if video:
             path, row = fetch_video(client, item, tmp)
         else:
             row, _ = choose(item)
             path = tmp / "media"
             fetch(client, row, path)
+        measuring = getattr(client, "capture_mode", False) is True
+        if measuring:
+            client.transfer_seconds += time.monotonic() - started
+            started = time.monotonic()
         try:
             ext = inspect_file(path, video, row.get("requires_audio"), minimum)
         except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
@@ -691,6 +697,8 @@ def transfer(client, item, base, minimum, *, verified=None, previous=None):
             if dest != base.with_suffix(ext):
                 client.log("Keeping an additional Instagram representation.")
             verified.update(info)
+        if measuring:
+            client.verify_seconds += time.monotonic() - started
         check(client.stop)
         os.replace(path, dest)
         return dest

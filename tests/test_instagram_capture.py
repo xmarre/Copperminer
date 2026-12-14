@@ -109,6 +109,83 @@ class CapturePlan(unittest.TestCase):
             refresh_captured(self.c, {"automatic": True}, "Posts", "", post)
         self.c.capture.assert_called_once_with("Post", "B11", "")
 
+    def test_pipeline_overlap_proof_and_revalidation(self):
+        # The second acquisition and first transfer must each start before
+        # the other can finish. No timing threshold infers concurrency.
+        second_started = threading.Event()
+        transfer_started = threading.Event()
+        calls = []
+        posts = [photo(11), photo(12)]
+        self.c.stop = None
+        self.c.transfer_seconds = self.c.verify_seconds = 0
+
+        def detail(client, plan, category, key, post):
+            calls.append(post["pk"])
+            if post["pk"] == "12":
+                second_started.set()
+                self.assertTrue(transfer_started.wait(3))
+            return dict(post, _capture_detail=True)
+
+        def fetch(client, row, path):
+            transfer_started.set()
+            self.assertTrue(second_started.wait(3))
+            Image.new("RGB", (64, 64)).save(path, format="JPEG")
+
+        with tempfile.TemporaryDirectory() as output, patch(
+            "instagram_capture.refresh_captured", side_effect=detail
+        ), patch("instagram_media.fetch", side_effect=fetch):
+            root = Path(output).resolve()
+
+            def run(quick=True):
+                plan = dict(capture=True, automatic=True, user=USER, kind="Profile",
+                            captured={"Posts:": posts})
+                db = archive.database(root)
+                try:
+                    writer = archive.Archive(self.c, db, root, plan, (0, 0), False, quick)
+                    writer.collection("Posts", "", "Posts")
+                    return writer.detail_hits
+                finally:
+                    db.close()
+
+            self.assertEqual(run(), 0)
+            self.assertEqual(calls, ["11", "12"])
+            self.assertEqual(run(), 2)
+            self.assertEqual(calls, ["11", "12"])
+            posts[0]["image_versions2"]["candidates"][0]["has_gain_map"] = True
+            self.assertEqual(run(), 1)
+            self.assertEqual(calls[-1], "11")
+            next(root.rglob("12_01_12.jpg")).unlink()
+            self.assertEqual(run(), 1)
+            self.assertEqual(calls[-1], "12")
+            self.assertEqual(run(quick=False), 0)
+            self.c.scope = "another-account"
+            self.assertEqual(run(), 0)
+
+    def test_lookahead_stops_at_rejection(self):
+        self.c.stop = None
+        plan = dict(capture=True, automatic=True, user=USER, kind="Profile",
+                    captured={"Posts:": [photo(11), photo(12), photo(13)]})
+        with tempfile.TemporaryDirectory() as output, patch(
+            "instagram_capture.refresh_captured", side_effect=api.Intervention("restricted")
+        ) as detail:
+            root = Path(output).resolve()
+            db = archive.database(root)
+            try:
+                writer = archive.Archive(self.c, db, root, plan, (0, 0), False, True)
+                with self.assertRaisesRegex(api.Intervention, "restricted"):
+                    writer.collection("Posts", "", "Posts")
+                self.assertEqual(detail.call_count, 1)
+            finally:
+                db.close()
+
+    def test_incomplete_detail_cannot_authorize_reuse(self):
+        post = photo(11)
+        record = {"category": "Posts", "item": dict(post, _capture_detail=True)}
+        for state in ({"stopReason": "cancelled"}, {"coverage": {"Posts:": "network-busy"}}):
+            self.c.capture.return_value = dict(snapshot([record]), **state)
+            with self.assertRaises(api.Unavailable):
+                refresh_captured(self.c, {"automatic": True}, "Posts", "", post)
+
     def test_avatar_only_profile(self):
         user = dict(USER, hd_profile_pic_versions=[{
             "url": CDN + "avatar.jpg", "width": 640, "height": 640}])
@@ -329,6 +406,9 @@ class BrowserCaptureIntegration(unittest.TestCase):
         with tempfile.TemporaryDirectory() as profile, sync_playwright() as pw:
             context = pw.chromium.launch_persistent_context(
                 profile, channel="chromium", headless=True,
+                ignore_default_args=["--disable-background-timer-throttling",
+                                     "--disable-renderer-backgrounding",
+                                     "--disable-backgrounding-occluded-windows"],
                 args=[f"--disable-extensions-except={extension}",
                       f"--load-extension={extension}"],
             )
@@ -431,6 +511,19 @@ class BrowserCaptureIntegration(unittest.TestCase):
                     } finally {clearInterval(drain);}
                 }"""), [5200, True, "", True])
 
+                self.assertEqual(helper.evaluate("""async () => {
+                    const scope = new BrowserCapture({automatic:true},
+                        {viewer:"9",params:{job:"a".repeat(32),kind:"Profile",value:"example"}},
+                        async () => null, () => {});
+                    scope.state = "recording";
+                    scope.scanPage = async () => { throw new Error("scope"); };
+                    scope.verify = async () => ({route:{category:"Posts",key:""}});
+                    await scope.scanSafely("https://www.instagram.com/example/reels/", true);
+                    scope.scanPage = async () => { throw new Error("rejected"); };
+                    try { await scope.scanSafely("https://www.instagram.com/example/tagged/", true); }
+                    catch (e) { return [scope.coverage["Reels:"], scope.active(), e.message]; }
+                }"""), ["redirected", True, "rejected"])
+
                 def wait_for(predicate, seconds=150):
                     deadline = time.monotonic() + seconds
                     while time.monotonic() < deadline:
@@ -441,6 +534,7 @@ class BrowserCaptureIntegration(unittest.TestCase):
                               helper.locator("#captureStatus").inner_text())
 
                 with ThreadPoolExecutor(max_workers=1) as pool, patch.object(api, "PACER", Mock()):
+                    start = time.monotonic()
                     future = pool.submit(archive.discover, ROOT, logs.append, stop,
                                          bridge.CAPTURE_SOURCE)
                     try:
@@ -448,11 +542,29 @@ class BrowserCaptureIntegration(unittest.TestCase):
                         code = next(s for s in logs if re.fullmatch(r"\d+:[A-Za-z0-9_-]{32}", s))
                         helper.locator("#code").fill(code)
                         helper.locator("#automatic").check()
+                        helper.evaluate("""() => {
+                            window.activations = [];
+                            chrome.tabs.onActivated.addListener(({tabId}) => activations.push(tabId));
+                        }""")
                         helper.locator("#connect").click()
+                        wait_for(lambda: "initial" in requests_seen)
+                        self.assertEqual(helper.evaluate("activations"), [])
+                        # Browse an unrelated tab with normal background timer policy.
+                        foreground = context.new_page()
+                        foreground.set_content("<input>")
+                        foreground.bring_to_front()
+                        foreground.locator("input").focus()
+                        foreground.wait_for_function(
+                            "document.activeElement === document.querySelector('input') && !document.hidden"
+                        )
+                        foreground.keyboard.type("keep this text")
+                        wait_for(lambda: helper.evaluate("activations.length") == 1, 5)
+                        helper.evaluate("activations.length = 0")
                         # From here, no browser clicks, scrolls or navigation
                         # are performed by the test.
                         wait_for(future.done)
                         first = future.result()["_instagram"]
+                        print("discovery", time.monotonic() - start, flush=True)
                         self.assertEqual(first["user"]["pk"], "57")
                         self.assertEqual(
                             {k: {v["pk"] for v in rows} for k, rows in first["captured"].items()},
@@ -460,6 +572,11 @@ class BrowserCaptureIntegration(unittest.TestCase):
                              "Tagged:": {"411"}, "Stories:": {"511"},
                              "Highlights:72": {"611"}},
                         )
+                        worker_id = helper.evaluate("connection.workerId")
+                        self.assertTrue(helper.evaluate("""async () => {
+                            const tab = await chrome.tabs.get(connection.workerId);
+                            return !tab.active && tab.mutedInfo.muted && tab.id !== connection.tab;
+                        }"""))
                         self.assertTrue(first["incomplete"])
                         self.assertEqual(navigation, ["/", "/example/", "/example/reels/",
                                                       "/example/tagged/", "/stories/example/",
@@ -495,10 +612,15 @@ class BrowserCaptureIntegration(unittest.TestCase):
                             api.PacedSession, "request", autospec=True, side_effect=cdn_request
                         ):
                             selected = [("Stories", "ig:Stories:", []), ("Posts", "ig:Posts:", [])]
+                            start = time.monotonic()
                             future = pool.submit(archive.download, ROOT, selected, output, logs.append,
                                                  first, bridge.CAPTURE_SOURCE)
                             wait_for(future.done)
                             future.result()
+                            timing = [s for s in logs if "Capture diagnostics:" in s]
+                            print("download", time.monotonic() - start, timing, flush=True)
+                            self.assertEqual(sum("attachments=1" in s for s in timing), 3)
+                            self.assertEqual(worker.evaluate("leases.size"), 0)
                             self.assertEqual(len(list(Path(output).rglob("*.jpg"))), 5)
                             self.assertIn(CDN + "111-hi.jpg", transfers)
                             self.assertNotIn(CDN + "111.jpg", transfers)
@@ -513,6 +635,7 @@ class BrowserCaptureIntegration(unittest.TestCase):
                                              logs.append, stop, bridge.CAPTURE_SOURCE)
                         wait_for(future.done)
                         second = future.result()["_instagram"]
+                        self.assertEqual(helper.evaluate("connection.workerId"), worker_id)
                         self.assertEqual(second["user"]["pk"], "58")
                         self.assertEqual([x["pk"] for x in second["captured"]["Posts:"]], ["711"])
                         self.assertEqual(list(second["captured"]), ["Posts:"])
@@ -565,6 +688,11 @@ class BrowserCaptureIntegration(unittest.TestCase):
                                 currentCaptureIdentity = original; connection = previous;
                             }
                         }"""))
+                        wait_for(lambda: worker.evaluate("workers.size") == 0, 10)
+                        self.assertEqual(tab.url, api.WEB)
+                        self.assertEqual(helper.evaluate("activations"), [])
+                        self.assertEqual(foreground.locator("input").input_value(), "keep this text")
+                        self.assertTrue(foreground.evaluate("!document.hidden"))
                         first["captured"].close()
                         second["captured"].close()
                         interrupted["captured"].close()

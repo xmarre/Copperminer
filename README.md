@@ -161,13 +161,13 @@ aesthetic quality. A separate manual review is still needed for curated datasets
 ### Instagram browser capture
 
 Use **Browser capture** when Instagram's metadata APIs are unavailable. This
-mode uses a signed-in regular Chrome tab to navigate requested targets and
+mode uses the signed-in Chrome account to navigate requested targets and
 capture media metadata from ordinary site responses. It does not replay
 metadata requests. The existing quality-selection, HDR, validation and
 archive index code processes the captured representations.
 
 1. Reload the unpacked extension in `chrome://extensions` after updating.
-   Open any signed-in Instagram tab that Copperminer can use for navigation.
+   Open any signed-in Instagram tab for account verification.
 2. Select **Browser capture**, enter a target URL and start discovery. Open
    the extension, select the tab, enable automatic navigation, and enter
    the connection code. Consent remains in effect until disconnection. Opening stories may mark them
@@ -181,8 +181,13 @@ archive index code processes the captured representations.
 
 If automatic navigation is not enabled at pairing, manual capture remains
 available for the exact target page. The selected tab and connection page
-must remain open. Chrome displays a debugging notice during capture and activates the selected
-Instagram tab so its ordinary page loading and scrolling can run.
+must remain open. With automatic navigation enabled, the extension creates
+one muted inactive tab in the connection window. Leave that worker tab in
+the background. Selecting it hands control to you and interrupts any active
+scan. The extension releases the page between jobs and closes its worker at
+disconnect. Chrome displays its debugging notice during capture. Background
+throttling or visibility-dependent loading can limit discovery. A profile
+redirect, missing metadata or a stalled page does not establish exhaustion.
 Capture stops on authentication rejection, rate limiting, target or account
 changes, or cancellation. Only matching media metadata is exported; cookies,
 headers and raw responses remain in Chrome.
@@ -197,14 +202,24 @@ Copperminer. Stories and highlights not linked by the profile may require their
 own URLs.
 
 When downloading selected albums in automatic mode, Copperminer opens the detail
-page of each captured post that has not already been enriched, including
-incomplete carousels. It preserves additional offered media variants, then
-downloads and validates the selected representation. Expired media URLs trigger
+page for new posts and incomplete carousels. One browser request can run
+ahead of the archive writer. Stories and highlights take priority. Consecutive
+post details share a debugger attachment. The writer merges offered variants
+and validates the selected representation. Quick scan can reuse a previous
+successful detail check for the same viewer, identical collection metadata
+and unchanged indexed files. A new detail-only variant cannot be detected
+on a cache hit. Disable Quick scan and rediscover to check all details again.
+The archive stores fingerprints and file references for this check, without
+persisting signed links in the new table. Expired media URLs trigger
 a targeted refresh rather than a full profile rescan. If the site no longer
 delivers the media, or returns an access restriction, the entry or job is reported
 incomplete. Normal Stop retains already verified capture records when possible.
-Live site compatibility and availability of original-quality representations
-are not guaranteed.
+Diagnostics report navigation and quiet time, response and attachment
+counts, metadata processing, detail requests, changed selections, archive
+hits, transfer and verification time. Timings overlap. A changed URL can
+change a selection without changing its bytes. These counts do not establish
+a quality difference or complete coverage. Live site compatibility and
+availability of original-quality representations are not guaranteed.
 
 ### Request pacing
 

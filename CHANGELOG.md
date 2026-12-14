@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Reload the unpacked Chrome extension after updating (protocol 7, extension 1.4.0).
+- Automatic Instagram capture uses a dedicated muted background tab. Keep the signed-in tab and connection page open. Leave the worker in the background.
+- Overlap post detail acquisition with archive writes, reuse debugger attachments and skip eligible verified files during Quick scan. Disable Quick scan and rediscover to recheck detail-only changes.
+- Report browser timings, selection changes, archive reuse and partial collection outcomes.
+
 ## 0.4.15 — 2026-12-14
 
 ### Added

@@ -103,6 +103,7 @@ def discover_capture(c, url, kind, value, detail):
         if isinstance(coverage, dict):
             for handle, status in coverage.items():
                 if isinstance(handle, str) and re.fullmatch(r"(?:Posts|Reels|Tagged|Stories|Highlights):[0-9]*", handle) and status in (
+                        "scope", "navigation", "cancelled", "redirected", "navigation-timeout", "no-response", "no-matching-metadata",
                         "visible-end", "pagination-end", "pagination-stalled", "page-observed", "no-main", "network-busy", "scroll-stalled", "memory-limit", "time-limit", "unavailable", "access-limited"):
                     c.log(f"Browser scan {handle.rstrip(':')}: {status}.")
         if snapshot.get("stopReason") in ("memory-limit", "time-limit", "scope", "navigation", "unavailable", "cancelled"):
@@ -134,12 +135,14 @@ def refresh_captured(c, plan, category, key, post):
         args = ("Profile", author["username"], "avatar")
     else:
         raise Unavailable("Captured media has no supported refresh route.")
-    c.log("Opening the captured media's detail page in Chrome.")
+    c.log("Acquiring media details in the background tab.")
     result = c.capture(*args)
     index = result.get("index")
     try:
         if result.get("viewer") != c.viewer:
             raise Intervention("Capture account changed. Discover again.")
+        if result.get("stopReason") or "network-busy" in result.get("coverage", {}).values():
+            raise Unavailable("Detail acquisition stopped before metadata settled.")
         user = result.get("user")
         if (not isinstance(user, dict) or pk(user) != pk(author)
                 or str(user.get("username", "")).lower() != author["username"].lower()):

@@ -31,7 +31,7 @@ async function local(c, path, body) {
   return response.json();
 }
 
-// Runs only in the explicitly selected Instagram document, in an isolated
+// Runs only in the selected or worker Instagram document, in an isolated
 // extension world. No cookie values are returned to the extension or app.
 async function metadata(command) {
   const getPath = /^(?:users\/web_profile_info\/|users\/[0-9]+\/info\/|media\/[0-9]+\/info\/|feed\/user\/[0-9]+\/|usertags\/[0-9]+\/feed\/|highlights\/[0-9]+\/highlights_tray\/|feed\/reels_media\/)$/;
@@ -237,7 +237,7 @@ async function execute(c, request) {
       return captureResult({source: "document", viewer: c.viewer});
     } catch { return {error: "tab"}; }
   }
-  if (["capture/prepare", "capture/status", "capture/cancel"].includes(request.path)) {
+  if (["capture/prepare", "capture/status", "capture/cancel", "capture/release"].includes(request.path)) {
     return captureCommand(c, request);
   }
   try {
@@ -256,6 +256,7 @@ async function execute(c, request) {
 async function pump(c) {
   while (connection === c && !c.closed) {
     try {
+      c.worker?.postMessage({});
       const {request} = await local(c, "/poll", {});
       if (request) {
         const result = await execute(c, request);
@@ -308,7 +309,7 @@ $("form").addEventListener("submit", async event => {
   $("code").value = "";
   const c = {base: "http://127.0.0.1:" + Number(match[1]), token: match[2], tab, automatic: $("automatic").checked};
   try {
-    const paired = await local(c, "/pair", {protocol: 6});
+    const paired = await local(c, "/pair", {protocol: 7});
     c.token = paired.token;
     if (typeof c.token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(c.token)) throw new Error();
     connection = c;
@@ -355,7 +356,7 @@ function renderCapture(s) {
   $("capture").hidden = !s;
   if (!s) return;
   const messages = {
-    ready: "Ready to capture " + s.kind + " " + s.value + ". Click Start capture.",
+    ready: s.automatic ? "Preparing background capture." : "Ready to capture " + s.kind + " " + s.value + ". Click Start capture.",
     recording: (s.automatic ? "Automatic capture running. " : "Recording. Browse the target. ") + "Captured entries: " + s.observations,
     finishing: "Finishing capture...",
     stopping: "Stopping capture and retaining verified records...",
@@ -370,8 +371,45 @@ function renderCapture(s) {
   $("cancelCapture").disabled = !["ready", "recording", "finishing"].includes(s.state);
 }
 
-async function disposeCapture(c) {
-  if (c?.capture) {
+async function ensureWorker(c) {
+  if (c.worker) return;
+  const port = chrome.runtime.connect({name: "copperminer-worker"});
+  c.worker = port;
+  await new Promise((resolve, reject) => {
+    port.onDisconnect.addListener(() => {
+      if (c.worker === port) {
+        c.worker = null;
+        c.workerId = null;
+        void c.capture?.fail("worker");
+        void releaseDebugger(c);
+      }
+      reject(new Error("worker"));
+    });
+    port.onMessage.addListener(({id}) => {
+      if (c.closed || c.worker !== port) return reject(new Error("worker"));
+      c.workerId = id;
+      resolve();
+    });
+  });
+}
+
+async function releaseDebugger(c) {
+  const previous = c.parked;
+  if (!previous) return c.releasing;
+  c.parked = null;
+  clearTimeout(previous.expiry);
+  c.releasing = previous.detach();
+  await c.releasing;
+}
+
+async function disposeCapture(c, reuse = false) {
+  if (!reuse) await releaseDebugger(c);
+  else await c.releasing;
+  if (c.closed && c.worker) {
+    c.worker.disconnect();
+    c.worker = null;
+  }
+  if (c?.capture && c.capture !== c.parked) {
     await c.capture.dispose();
     c.capture = null;
   }
@@ -381,6 +419,11 @@ async function disposeCapture(c) {
 async function captureCommand(c, request) {
   try {
     if (c.closed || connection !== c) return {error: "tab"};
+    if (request.path === "capture/release") {
+      if (request.viewer !== c.viewer) return {error: "account"};
+      await releaseDebugger(c);
+      return captureResult({state: "released"});
+    }
     const job = request.params?.job;
     if (typeof job !== "string" || !/^[0-9a-f]{32}$/.test(job)) return {error: "tab"};
     if (request.path === "capture/cancel") {
@@ -395,13 +438,20 @@ async function captureCommand(c, request) {
       return captureResult(result || {state: "cancelled"});
     }
     if (request.path === "capture/prepare") {
-      await disposeCapture(c);
+      await disposeCapture(c, request.params.kind === "Post");
       if (c.closed || connection !== c) return {error: "tab"};
       const identity = await currentCaptureIdentity(c, request.viewer);
       if (c.closed || connection !== c) return {error: "tab"};
       if (!identity || identity.viewer !== request.viewer ||
           (c.automatic && c.viewer !== request.viewer)) return {error: "account"};
-      const s = new BrowserCapture(c, request, currentCaptureIdentity, value => {
+      if (c.automatic) {
+        await ensureWorker(c);
+        if (!c.workerId) return {error: "tab"};
+      }
+      if (c.closed || connection !== c) return {error: "tab"};
+      const tab = c.automatic ? c.workerId : c.tab;
+      const s = new BrowserCapture(c, request, (_, viewer) =>
+        currentCaptureIdentity({tab}, viewer), value => {
         if (connection === c && !c.closed && c.capture === value) renderCapture(value);
       });
       if (!s.automatic && !(await s.inScope())) return captureResult({state: "failed", reason: "scope"});
