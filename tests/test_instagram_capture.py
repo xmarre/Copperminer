@@ -649,6 +649,13 @@ class BrowserCaptureIntegration(unittest.TestCase):
                         }""")
                         helper.locator("#connect").click()
                         wait_for(lambda: "initial" in requests_seen)
+                        # Playwright emulates focus for every main-frame page.
+                        # Disable this override on the extension's worker,
+                        # so its visibility reflects actual tab activation.
+                        wait_for(lambda: any(page.url == ROOT for page in context.pages), 5)
+                        capture_page = next(page for page in context.pages if page.url == ROOT)
+                        focus_session = context.new_cdp_session(capture_page)
+                        focus_session.send("Emulation.setFocusEmulationEnabled", {"enabled": False})
                         self.assertEqual(helper.evaluate("activations"), [])
                         # Browse an unrelated tab with normal background timer policy.
                         foreground = context.new_page()
@@ -659,6 +666,7 @@ class BrowserCaptureIntegration(unittest.TestCase):
                             "document.activeElement === document.querySelector('input') && !document.hidden"
                         )
                         foreground.keyboard.type("keep this text")
+                        capture_page.wait_for_function("document.hidden && !document.hasFocus()", timeout=5000)
                         wait_for(lambda: helper.evaluate("activations.length") == 1, 5)
                         helper.evaluate("activations.length = 0")
                         # From here, no browser clicks, scrolls or navigation
@@ -667,7 +675,9 @@ class BrowserCaptureIntegration(unittest.TestCase):
                         try:
                             first = future.result()["_instagram"]
                         except Exception:
-                            print("Capture failure:", logs[-12:], navigation[-8:], flush=True)
+                            print("Capture failure diagnostics:", [
+                                s for s in logs[-12:] if s.startswith("Capture diagnostics:")
+                            ], navigation[-8:], flush=True)
                             raise
                         print("discovery", time.monotonic() - start, flush=True)
                         self.assertEqual(first["user"]["pk"], "57")
