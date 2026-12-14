@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.4.15 — 2026-12-14
+
+### Added
+
+- Add Browser capture mode with session-scoped consent for automatic profile navigation and scrolling. Collect media metadata delivered by Instagram's web application without replaying metadata requests. Reuse the connection for subsequent profiles.
+- Stream captured records through bounded batches into a temporary disk-backed index. Preserve verified partial collections and completed archive files.
+- Acquire post-detail metadata during selected-album downloads to resolve incomplete carousels and obtain additional offered representations. Refresh expired media URLs by target.
+
+### Safety and reliability
+
+- Bind capture jobs to the account, connection and document generation. Revoke navigation on disconnect, acknowledge cancellation and release the debugger. Stop on recognized access restrictions, including application errors returned with HTTP 200.
+- Track outstanding pagination requests and recognized pagination metadata. Report stalled scans and partial coverage.
+- Preserve richer representation metadata and high-resolution avatar candidates. Separate ordinary stories from highlights.
+
+### Upgrade and limitations
+
+- Reload the unpacked Copperminer extension in Chrome after upgrading (browser protocol 6, extension 1.3.0). Select Browser capture and enable automatic navigation when pairing. Keep the selected Instagram tab and extension connection tab open. Opening stories can mark them as viewed.
+- Live Instagram response compatibility, full historical coverage and original-quality/HDR availability remain unverified. Stories and highlights not linked by the profile may require their own URLs. The temporary discovery index does not persist across application restarts; completed archive files do.
+- Chromium integration tests use controlled responses and cover navigation, pagination, cancellation, connection reuse, detail enrichment, targeted expiry recovery and bounded queue backpressure.
+
 ## 0.4.14 — 2026-12-13
 
 ### Fixed
