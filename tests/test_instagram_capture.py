@@ -225,6 +225,31 @@ class CapturePlan(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_interrupted_detail_pipeline_reports_completed_entries(self):
+        self.c.stop = None
+        self.c.transfer_seconds = self.c.verify_seconds = 0
+        posts = [photo(11), photo(12), photo(13)]
+        plan = dict(capture=True, automatic=True, user=USER, kind="Profile",
+                    captured={"Posts:": posts})
+        def detail(client, plan, category, key, post):
+            if post["pk"] == "12":
+                raise api.Intervention("lost debugger")
+            return dict(post, _capture_detail=True)
+        with tempfile.TemporaryDirectory() as output, patch(
+            "instagram_capture.refresh_captured", side_effect=detail
+        ) as refresh, patch("instagram_media.fetch",
+                           side_effect=lambda client, row, path:
+                           Image.new("RGB", (64, 64)).save(path, format="JPEG")):
+            root = Path(output).resolve()
+            with archive.closing(archive.database(root)) as db:
+                writer = archive.Archive(self.c, db, root, plan, (0, 0), False, True)
+                with self.assertRaisesRegex(api.Intervention, "lost debugger"):
+                    writer.collection("Posts", "", "Posts")
+                self.assertEqual(refresh.call_count, 2)
+                self.assertEqual(len(list(root.rglob("*.jpg"))), 1)
+                self.assertTrue(any("Posts · 1 entries · 1 saved" in call.args[0]
+                                    for call in self.c.log.call_args_list))
+
     def test_incomplete_detail_cannot_authorize_reuse(self):
         post = photo(11)
         record = {"category": "Posts", "item": dict(post, _capture_detail=True)}
@@ -369,7 +394,7 @@ class BrowserCaptureIntegration(unittest.TestCase):
                         # A real page navigation is allowed within the scope.
                         tab.reload()
                         tab.evaluate("async () => { await (await fetch('/api/graphql', {method:'POST', body:'fixture'})).json(); }")
-                        wait_for(lambda: "Captured entries: 1" in helper.locator("#captureStatus").inner_text())
+                        wait_for(lambda: "Indexed entries: 1" in helper.locator("#captureStatus").inner_text())
                         helper.locator("#finishCapture").click()
                         wait_for(future.done)
                         plan = future.result()["_instagram"]
@@ -421,7 +446,8 @@ class BrowserCaptureIntegration(unittest.TestCase):
         reel = {"pk": "311", "code": "Reel311", "media_type": 2, "user": USER,
                 "video_versions": [{"url": CDN + "311.mp4", "width": 720, "height": 1280}]}
         tagged = photo(411, OTHER)
-        tagged["usertags"] = {"in": [{"user": USER}]}
+        # The tagged grid can omit the explicit usertags field. A rendered
+        # permalink corroborates membership, unlike the unrendered 412.
         story = photo(511)
         highlight = photo(611)
         carousel = {"pk": "333", "code": "B333", "user": USER, "media_type": 8,
@@ -440,10 +466,11 @@ class BrowserCaptureIntegration(unittest.TestCase):
             "initial": {"data": {"xdt_api__v1__feed__user_timeline_graphql_connection": {
                 "edges": [{"node": photo(111)}, {"node": carousel}, {"node": photo(999, OTHER)}],
                 "page_info": {"has_next_page": True, "end_cursor": "next"}}}},
-            "next": {"data": {"xdt_api__v1__feed__user_timeline_graphql_connection": {
-                "edges": [{"node": photo(211)}], "page_info": {"has_next_page": False}}}},
+            "next": {"data": {"user": {**USER, "edge_owner_to_timeline_media": {
+                "edges": [{"node": photo(211)}], "page_info": {"has_next_page": False}}}}},
             "reels": {"data": {"clips": {"edges": [{"node": {"media": reel}}]}}},
-            "tagged": {"data": {"tagged": {"edges": [{"node": tagged}]}}},
+            "tagged": {"data": {"tagged": {"edges": [{"node": tagged},
+                {"node": photo(412, OTHER)}], "page_info": {"has_next_page": False}}}},
             "story": {"data": {"xdt_api__v1__feed__reels_media__connection": {
                 "edges": [{"node": {"id": "57", "user": USER, "items": [story]}},
                            {"node": {"id": "highlight:72", "user": USER, "items": [highlight]}}]}}},
@@ -530,11 +557,20 @@ class BrowserCaptureIntegration(unittest.TestCase):
                             content += ('<a href="/stories/example/">Story</a>'
                                         '<a href="/stories/highlights/72/">Highlight</a>'
                                         '<a href="/stories/highlights/73/">Unavailable highlight</a>'
-                                        '<div style="height:1600px"></div>')
+                                        '<div id="grid" style="height:260px;overflow-y:auto">'
+                                        '<a href="/p/B111/"><div style="height:400px">First</div></a>'
+                                        '<a href="/p/B333/"><div style="height:400px">Last</div></a>'
+                                        '</div><div style="height:1600px"></div>')
                             script += (
-                                "let sent=false;addEventListener('scroll',()=>{"
-                                "if(!sent&&scrollY>0){sent=true;req('next');}});"
+                                "const grid=document.querySelector('#grid');"
+                                "let sent=false, reached=false, left=false;"
+                                "grid.addEventListener('scroll',()=>{"
+                                "const bottom=grid.scrollTop+grid.clientHeight>=grid.scrollHeight-4;"
+                                "if(bottom){if(reached&&left&&!sent){sent=true;req('next');}reached=true;}"
+                                "else if(reached)left=true;});"
                             )
+                        if name == "tagged":
+                            content += '<a href="/p/B411/">Tagged tile</a>'
                         script += "</script>"
                     r.fulfill(status=200, content_type="text/html",
                               body="<html><title>Fixture</title><body>" + content
@@ -563,6 +599,29 @@ class BrowserCaptureIntegration(unittest.TestCase):
                         captureMetadataURL('https://evil.example/graphql'),
                         capturePagination({data:{polaris_ordered_timeline_connection:{page_info:{has_next_page:true}}}}, {category:'Posts'})];
                 }"""), [2, True, True, False, True])
+
+                self.assertEqual(helper.evaluate("""async () => {
+                    const scope = new BrowserCapture({automatic:true},
+                        {viewer:"9",params:{job:"a".repeat(32),kind:"Profile",value:"example"}},
+                        async () => null, () => {});
+                    scope.state = "recording";
+                    const user = {pk:"57",username:"example"};
+                    const root = {data:{user:{...user,edge_owner_to_timeline_media:{
+                        page_info:{has_next_page:false},edges:[{node:{pk:"1",code:"B1",user,
+                        product_type:"clips",media_type:2,
+                        video_versions:[{url:"https://test.cdninstagram.com/1.mp4"}]}}]}}}};
+                    const wrong = {data:{user:{pk:"58",username:"unrelated",
+                        edge_owner_to_timeline_media:{page_info:{has_next_page:false}}}}};
+                    const route = {category:"Posts",key:""};
+                    await collectCapture(root,scope,route,row=>scope.accept(row),scope.stats,
+                        (owner,unavailable)=>scope.acceptProfile(owner,unavailable),scope.generation);
+                    const patch = {incremental:[{path:["timeline","page_info"],data:{has_next_page:true}}]};
+                    const unrelated = {incremental:[{path:["timeline","edges",0,"comments","page_info"],
+                        data:{has_next_page:false}}]};
+                    return [capturePagination(root,route,scope),capturePagination(wrong,route,scope),
+                        capturePagination(patch,route,scope),capturePagination(unrelated,route,scope),
+                        scope.drain().map(row=>row.category)];
+                }"""), [False, None, True, None, ["Posts"]])
 
                 self.assertEqual(helper.evaluate("""async () => {
                     const scope = new BrowserCapture({tab:1, automatic:true},
@@ -627,6 +686,29 @@ class BrowserCaptureIntegration(unittest.TestCase):
                         return [c.restricted, c.failure];
                     } finally { guard.close(); }
                 }"""), ["rejected", "rejected"])
+
+                self.assertEqual(helper.evaluate("""async () => {
+                    const c = {capture:{state:"finished", fail: async reason => {
+                        c.failure = reason;
+                    }}};
+                    const guard = new WorkerRestrictionGuard(c, 123456);
+                    try {
+                        guard.onEvent("Page.frameNavigated", {frame:{id:"main",loaderId:"old",url:"https://www.instagram.com/example/"}});
+                        const request = {frameId:"main",loaderId:"old",requestId:"stale",
+                            type:"XHR",request:{url:"https://www.instagram.com/api/graphql"}};
+                        guard.onEvent("Network.requestWillBeSent", request);
+                        guard.onEvent("Network.responseReceived", {...request,response:{status:200,
+                            mimeType:"application/json",url:request.request.url}});
+                        const before = guard.activePending();
+                        guard.onEvent("Page.frameNavigated", {frame:{id:"main",loaderId:"new",url:"https://www.instagram.com/p/B111/"}});
+                        const after = guard.activePending();
+                        const retained = guard.pending.has("stale");
+                        // Late restrictions still stop the entire connection.
+                        guard.onEvent("Network.responseReceived", {...request,response:{status:429,
+                            url:request.request.url}});
+                        return [before,after,retained,c.restricted,c.failure];
+                    } finally {guard.close();}
+                }"""), [1, 0, True, "rejected", "rejected"])
 
                 self.assertEqual(helper.evaluate("""async () => {
                     const scope = new BrowserCapture({automatic:true},
@@ -712,6 +794,9 @@ class BrowserCaptureIntegration(unittest.TestCase):
                             return !tab.active && tab.mutedInfo.muted && tab.id !== connection.tab;
                         }"""))
                         self.assertTrue(first["incomplete"])
+                        self.assertTrue(any("scrollProbes=1" in s for s in logs if "Capture diagnostics:" in s))
+                        self.assertTrue(any("Tagged: unmatched-metadata" in s for s in logs))
+                        self.assertTrue(any("Posts: pagination-end" in s for s in logs))
                         self.assertEqual(navigation, ["/", "/example/", "/example/reels/",
                                                       "/example/tagged/", "/stories/example/",
                                                       "/stories/highlights/72/", "/stories/highlights/73/"])
@@ -778,6 +863,40 @@ class BrowserCaptureIntegration(unittest.TestCase):
                         self.assertEqual(sum(bool(re.fullmatch(r"\d+:[A-Za-z0-9_-]{32}", s))
                                              for s in logs), 1)
                         self.assertEqual(worker.evaluate("leases.size"), 0)
+
+                        parked, proceed = threading.Event(), threading.Event()
+                        def recover_lease():
+                            with archive.job(bridge.CAPTURE_SOURCE, logs.append, stop, False) as client:
+                                one = client.capture("Post", "B111", "")
+                                one["index"].close()
+                                parked.set()
+                                if not proceed.wait(10):
+                                    raise AssertionError("lease handoff not released")
+                                two = client.capture("Post", "B211", "")
+                                try:
+                                    return two["stats"], two["index"].counts()
+                                finally:
+                                    two["index"].close()
+                        future = pool.submit(recover_lease)
+                        wait_for(lambda: parked.is_set() or future.done())
+                        if future.done():
+                            future.result()
+                        try:
+                            self.assertTrue(helper.evaluate("""() => {
+                                const lease = connection.parked;
+                                if (!lease?.port || !lease.attached) return false;
+                                lease.attached = false;
+                                return true;
+                            }"""))
+                        finally:
+                            proceed.set()
+                        wait_for(future.done)
+                        recovered, totals = future.result()
+                        self.assertEqual(recovered["leaseRecoveries"], 1)
+                        self.assertEqual(recovered["attachments"], 1)
+                        self.assertEqual(totals, {"Posts:": 1})
+                        self.assertEqual(worker.evaluate("leases.size"), 0)
+                        self.assertEqual(helper.evaluate("connection.workerId"), worker_id)
                         future = pool.submit(archive.discover, api.WEB + "redirected/",
                                              logs.append, stop, bridge.CAPTURE_SOURCE)
                         wait_for(future.done)
@@ -801,13 +920,32 @@ class BrowserCaptureIntegration(unittest.TestCase):
                         future = pool.submit(archive.discover, api.WEB + "interrupt/posts/",
                                              logs.append, stop, bridge.CAPTURE_SOURCE)
                         wait_for(lambda: "interrupt" in requests_seen and
-                                 "Captured entries: 1" in helper.locator("#captureStatus").inner_text())
+                                 "Indexed entries: 1" in helper.locator("#captureStatus").inner_text())
                         stop.set()
                         wait_for(future.done)
                         interrupted = future.result()["_instagram"]
                         self.assertEqual([x["pk"] for x in interrupted["captured"]["Posts:"]], ["811"])
                         self.assertEqual(worker.evaluate("leases.size"), 0)
                         stop.clear()
+                        future = pool.submit(archive.discover, api.WEB + "interrupt/posts/",
+                                             logs.append, stop, bridge.CAPTURE_SOURCE)
+                        wait_for(lambda: helper.evaluate("connection?.capture?.state === 'recording'") and
+                                 "Indexed entries: 1" in helper.locator("#captureStatus").inner_text())
+                        owned = helper.evaluate("connection.workerId")
+                        helper.evaluate("id => chrome.tabs.update(id, {active:true})", owned)
+                        wait_for(future.done)
+                        revoked = future.result()["_instagram"]
+                        self.assertEqual([x["pk"] for x in revoked["captured"]["Posts:"]], ["811"])
+                        self.assertTrue(revoked["incomplete"])
+                        self.assertTrue(helper.evaluate("""async id => {
+                            const tab = await chrome.tabs.get(id);
+                            return tab.active && tab.url === "https://www.instagram.com/interrupt/";
+                        }""", owned))
+                        revoked["captured"].close()
+                        foreground.bring_to_front()
+                        wait_for(lambda: helper.evaluate("activations.length") >= 2, 5)
+                        helper.evaluate("id => chrome.tabs.remove(id)", owned)
+                        helper.evaluate("activations.length = 0")
                         future = pool.submit(archive.discover, api.WEB + "restricted/",
                                              logs.append, stop, bridge.CAPTURE_SOURCE)
                         wait_for(future.done)
@@ -858,9 +996,13 @@ class BrowserCaptureIntegration(unittest.TestCase):
                             const id = takeover.workerId;
                             const generation = takeover.workerGeneration;
                             await workerNavigate(takeover, generation, "https://www.instagram.com/");
-                            await chrome.tabs.update(id, {active:true});
                             return {id,generation};
                         }""")
+                        wait_for(lambda: helper.evaluate("""async id => {
+                            const tab = await chrome.tabs.get(id);
+                            return tab.url === "https://www.instagram.com/" && tab.status === "complete";
+                        }""", taken["id"]), 10)
+                        helper.evaluate("id => chrome.tabs.update(id, {active:true})", taken["id"])
                         wait_for(lambda: helper.evaluate("takeover.workerId === null"), 10)
                         self.assertTrue(helper.evaluate("""async ({id,generation}) => {
                             try {

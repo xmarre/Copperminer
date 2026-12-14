@@ -17,7 +17,7 @@ from request_pacing import PacingCancelled
 MAX_BODY = 24 * 1024 * 1024
 PAIR_TIMEOUT = 300
 REQUEST_TIMEOUT = 40
-PROTOCOL = 7
+PROTOCOL = 8
 SOURCE = "existing chrome session"
 CAPTURE_SOURCE = "browser capture"
 ORIGIN = re.compile(r"chrome-extension://[a-p]{32}\Z")
