@@ -220,6 +220,7 @@ class BrowserCaptureIntegration(unittest.TestCase):
                               helper.locator("#captureStatus").inner_text())
 
                 with ThreadPoolExecutor(max_workers=1) as pool, patch.object(api, "PACER", Mock()):
+                    start = time.monotonic()
                     future = pool.submit(archive.discover, ROOT, logs.append, stop,
                                          bridge.CAPTURE_SOURCE)
                     try:
@@ -251,6 +252,7 @@ class BrowserCaptureIntegration(unittest.TestCase):
                             api.PacedSession, "request", autospec=True, side_effect=cdn_request
                         ):
                             selected = [("Posts", "ig:Posts:", [])]
+                            start = time.monotonic()
                             future = pool.submit(archive.download, ROOT, selected, output, logs.append,
                                                  plan, bridge.CAPTURE_SOURCE)
                             wait_for(future.done)
@@ -441,6 +443,7 @@ class BrowserCaptureIntegration(unittest.TestCase):
                               helper.locator("#captureStatus").inner_text())
 
                 with ThreadPoolExecutor(max_workers=1) as pool, patch.object(api, "PACER", Mock()):
+                    start = time.monotonic()
                     future = pool.submit(archive.discover, ROOT, logs.append, stop,
                                          bridge.CAPTURE_SOURCE)
                     try:
@@ -453,6 +456,7 @@ class BrowserCaptureIntegration(unittest.TestCase):
                         # are performed by the test.
                         wait_for(future.done)
                         first = future.result()["_instagram"]
+                        print("discovery", time.monotonic()-start,flush=True)
                         self.assertEqual(first["user"]["pk"], "57")
                         self.assertEqual(
                             {k: {v["pk"] for v in rows} for k, rows in first["captured"].items()},
@@ -495,10 +499,12 @@ class BrowserCaptureIntegration(unittest.TestCase):
                             api.PacedSession, "request", autospec=True, side_effect=cdn_request
                         ):
                             selected = [("Stories", "ig:Stories:", []), ("Posts", "ig:Posts:", [])]
+                            start = time.monotonic()
                             future = pool.submit(archive.download, ROOT, selected, output, logs.append,
                                                  first, bridge.CAPTURE_SOURCE)
                             wait_for(future.done)
                             future.result()
+                            print("download", time.monotonic()-start, [s for s in logs if "diagnostic" in s],flush=True)
                             self.assertEqual(len(list(Path(output).rglob("*.jpg"))), 5)
                             self.assertIn(CDN + "111-hi.jpg", transfers)
                             self.assertNotIn(CDN + "111.jpg", transfers)
