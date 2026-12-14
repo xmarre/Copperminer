@@ -589,7 +589,8 @@ class Client:
                 raise Intervention("Select the exact target in Chrome before starting capture.")
             automatic = result.get("automatic") is True
             if automatic:
-                self.log("Automatic browser capture started. Keep the connected Chrome tab open.")
+                if kind != "Post":
+                    self.log("Automatic browser capture started. Keep the connected Chrome tab open.")
             else:
                 self.log("Manual capture: click Start capture, browse the target, then Finish capture. "
                          "Enable automatic navigation when connecting to avoid these steps.")
@@ -601,6 +602,7 @@ class Client:
             last_category = ""
             state = "ready"
             progress = None
+            counts = {}
             last_report = 0.0
             while time.monotonic() < deadline:
                 check(self.stop)
@@ -615,6 +617,8 @@ class Client:
                         raise Error("Invalid browser capture batch.")
                     inserted = index.add(records) if records else 0
                     indexed += inserted
+                    if inserted:
+                        counts = index.counts()
                     category = result.get("category", "")
                     if automatic and (inserted or category != last_category or new_state != state):
                         deadline = time.monotonic() + 180
@@ -624,7 +628,8 @@ class Client:
                     fields = ("responses", "bodies", "roots", "bootstrap", "candidates", "normalized")
                     if isinstance(stats, dict):
                         fields += tuple(k for k in ("attachments", "navigations", "navigationMs",
-                                                    "settleMs", "parseMs") if k in stats)
+                                                    "settleMs", "parseMs", "leaseRecoveries",
+                                                    "scrollProbes", "taggedUnmatched", "guardPending") if k in stats)
                     if isinstance(stats, dict) and all(type(stats.get(key)) is int and
                             0 <= stats[key] <= 10**9 for key in fields):
                         self.log("Capture diagnostics: " + ", ".join(
@@ -649,25 +654,33 @@ class Client:
                         "account": "Chrome account identity changed or could not be verified.",
                         "limit": "Capture reached its response or memory limit.",
                         "conflict": "Instagram returned conflicting detail metadata. Capture stopped.",
-                        "debugger": "Chrome could not keep the capture connection. Close DevTools for that tab and reconnect.",
+                        "debugger": "Chrome lost the capture debugger or its lease. Reconnect and try again.",
+                        "debugger-cancelled": "Chrome debugging was cancelled. Capture stopped.",
+                        "network-busy": "Browser metadata requests did not settle. Capture stopped without starting another page.",
                         "empty": "No supported media metadata was captured from the target.",
                         "navigation": "Instagram did not finish loading the requested page. Check the selected tab.",
                         "cancelled": "Browser capture cancelled.",
                         "rejected": "Instagram rejected a metadata request during capture. Capture stopped; resolve access or rate-limit requirements in Chrome.",
                     }
                     message = messages.get(reason, "Browser capture failed. Reconnect and try again.")
+                    stage, detached = result.get("stage"), result.get("detachReason")
+                    if stage in ("prepare", "lease-drain", "lease-probe", "lease-transfer", "attach",
+                                 "page-enable", "frame-tree", "network-enable", "recording", "lease-park"):
+                        message += f" Capture stage: {stage}."
+                    if detached in ("target_closed", "canceled_by_user", "unknown"):
+                        message += f" Debugger detach: {detached}."
                     if automatic and reason == "empty":
                         raise Unavailable(message)
                     raise Intervention(message)
                 if new_state not in ("ready", "recording", "finishing"):
                     raise Error("Invalid browser capture state.")
-                if new_state != state and new_state == "recording":
+                if new_state != state and new_state == "recording" and (not automatic or kind != "Post"):
                     self.log("Browser capture running." if automatic else
                              "Browser capture running. Browse the target in Chrome; finish in the extension.")
-                category, count = result.get("category"), result.get("count")
-                if (automatic and new_state == "recording" and
-                        category in ("Posts", "Reels", "Tagged", "Stories", "Highlights") and
-                        type(count) is int and 0 <= count <= 10**9):
+                category = result.get("category")
+                if (automatic and kind != "Post" and new_state == "recording" and
+                        category in ("Posts", "Reels", "Tagged", "Stories", "Highlights")):
+                    count = sum(n for handle, n in counts.items() if handle.startswith(category + ":"))
                     now = time.monotonic()
                     if progress is None or progress[0] != category or (
                             progress[1] != count and now - last_report >= 10):

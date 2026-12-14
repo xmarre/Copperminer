@@ -104,9 +104,9 @@ def discover_capture(c, url, kind, value, detail):
             for handle, status in coverage.items():
                 if isinstance(handle, str) and re.fullmatch(r"(?:Posts|Reels|Tagged|Stories|Highlights):[0-9]*", handle) and status in (
                         "scope", "navigation", "cancelled", "redirected", "navigation-timeout", "no-response", "no-matching-metadata",
-                        "visible-end", "pagination-end", "pagination-stalled", "page-observed", "no-main", "network-busy", "scroll-stalled", "memory-limit", "time-limit", "unavailable", "access-limited"):
+                        "visible-end", "pagination-end", "pagination-stalled", "page-observed", "no-main", "network-busy", "scroll-stalled", "memory-limit", "time-limit", "unavailable", "access-limited", "unmatched-metadata", "worker"):
                     c.log(f"Browser scan {handle.rstrip(':')}: {status}.")
-        if snapshot.get("stopReason") in ("memory-limit", "time-limit", "scope", "navigation", "unavailable", "cancelled"):
+        if snapshot.get("stopReason") in ("memory-limit", "time-limit", "scope", "navigation", "unavailable", "cancelled", "worker"):
             c.log("Browser scan stopped before all collections were acquired. Retaining verified entries.")
         c.log(f"Captured {sum(counts.values())} entries in {len(counts)} albums. "
               "Only media delivered during this browsing session is included.")

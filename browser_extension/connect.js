@@ -309,7 +309,7 @@ $("form").addEventListener("submit", async event => {
   $("code").value = "";
   const c = {base: "http://127.0.0.1:" + Number(match[1]), token: match[2], tab, automatic: $("automatic").checked};
   try {
-    const paired = await local(c, "/pair", {protocol: 7});
+    const paired = await local(c, "/pair", {protocol: 8});
     c.token = paired.token;
     if (typeof c.token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(c.token)) throw new Error();
     connection = c;
@@ -357,10 +357,10 @@ function renderCapture(s) {
   if (!s) return;
   const messages = {
     ready: s.automatic ? "Preparing background capture." : "Ready to capture " + s.kind + " " + s.value + ". Click Start capture.",
-    recording: (s.automatic ? "Automatic capture running. " : "Recording. Browse the target. ") + "Captured entries: " + s.observations,
+    recording: (s.automatic ? "Automatic capture running. " : "Recording. Browse the target. ") + "Indexed entries: " + s.uniqueCount,
     finishing: "Finishing capture...",
     stopping: "Stopping capture and retaining verified records...",
-    finished: "Captured " + s.observations + " entries. Select albums in Copperminer.",
+    finished: "Capture finished. See the indexed collection totals in Copperminer.",
     failed: "Capture stopped. " + (s.reason || "Reconnect and start again."),
   };
   $("captureStatus").textContent = messages[s.state];
@@ -523,8 +523,10 @@ async function captureCommand(c, request) {
     if (s.state === "failed") await s.detach();
     const records = ["recording", "finishing"].includes(s.state) ? s.drain() : [];
     return captureResult({state: s.state === "stopping" ? "finishing" : s.state,
-      reason: s.reason, stats: {...s.stats},
-      viewer: s.viewer, user: s.user, records, count: s.observations,
+      reason: s.reason, stage: s.stage, detachReason: s.detachReason,
+      stats: {...s.stats, guardPending: c.guard ?
+        c.guard.inflight.size + c.guard.pending.size + c.guard.reads.size : 0},
+      viewer: s.viewer, user: s.user, records, count: s.uniqueCount,
       category: s.route?.category || ""});
   } catch {
     return {error: "tab"};

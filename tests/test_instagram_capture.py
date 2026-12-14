@@ -858,9 +858,13 @@ class BrowserCaptureIntegration(unittest.TestCase):
                             const id = takeover.workerId;
                             const generation = takeover.workerGeneration;
                             await workerNavigate(takeover, generation, "https://www.instagram.com/");
-                            await chrome.tabs.update(id, {active:true});
                             return {id,generation};
                         }""")
+                        wait_for(lambda: helper.evaluate("""async id => {
+                            const tab = await chrome.tabs.get(id);
+                            return tab.url === "https://www.instagram.com/" && tab.status === "complete";
+                        }""", taken["id"]), 10)
+                        helper.evaluate("id => chrome.tabs.update(id, {active:true})", taken["id"])
                         wait_for(lambda: helper.evaluate("takeover.workerId === null"), 10)
                         self.assertTrue(helper.evaluate("""async ({id,generation}) => {
                             try {
