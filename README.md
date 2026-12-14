@@ -276,9 +276,15 @@ Instagram page are accepted. A direct HTTPS media link on a supported Instagram
 or Facebook CDN downloads that representation only. A direct link cannot
 recover an expired signature or identify a higher-quality alternative.
 
-1. Choose a session in the Instagram row. Use **Public** for visible public
-   posts and profiles. Sign in for stories, highlights, tagged posts and the
-   separate Reels feed. Instagram can require sign-in for public pages too.
+1. Choose a session in the Instagram row. **Public** uses unauthenticated HTTP
+   requests. Instagram can return the initial profile page but reject older-post
+   pagination or require sign-in. Use **Browser capture** for signed-in Chrome
+   acquisition, including stories, highlights, tagged posts and the separate
+   Reels feed. If public pagination stops, resolve any access requirements in
+   Chrome, select Browser capture and discover again. Keep the same output
+   folder to reuse eligible verified media. The app remembers the Browser
+   capture selection after restart; account pairing and automatic navigation
+   still require consent. Other session choices are not remembered.
 2. Select **Discover Galleries**. Public profile discovery offers Posts and
    Profile Pictures; authenticated discovery also lists the separate Reels and
    Tagged feeds, Stories and individual highlights. Use **Select All** or select
