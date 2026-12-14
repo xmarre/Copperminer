@@ -54,43 +54,91 @@ chrome.runtime.onConnect.addListener(port => {
   });
 });
 
-// A separate port owns the tab even while there is no debugger attached.
-// Closing the connection page also releases an in-progress creation.
+// The connection page owns a dedicated tab until activation or disconnect.
+// Register activation before asynchronous creation. Check queued mutations
+// in the owner immediately before dispatch.
 const workers = new Map();
 chrome.runtime.onConnect.addListener(port => {
   if (port.name !== "copperminer-worker" ||
       port.sender?.url !== chrome.runtime.getURL("connect.html")) return;
-  let closed = false, id;
-  function release(remove) {
+  let closed = false, relinquished = false, id, created = false;
+  const activatedIds = new Set();
+
+  function owns() {
+    return !closed && !relinquished && id !== undefined &&
+      workers.get(id) === port.sender.documentId;
+  }
+  async function release(remove) {
     closed = true;
     if (id === undefined) return;
-    workers.delete(id);
-    chrome.tabs.onActivated.removeListener(activated);
-    chrome.tabs.onRemoved.removeListener(removed);
-    if (remove) void chrome.tabs.remove(id).catch(() => {});
-    id = undefined;
+    const tabId = id;
+    workers.delete(tabId);
+    // Keep observing activation until the last removal decision. Never
+    // remove a tab after the user has selected it, even if it is now hidden.
+    try {
+      if (remove && !relinquished) {
+        const tab = await chrome.tabs.get(tabId);
+        if (!relinquished && !tab.active) await chrome.tabs.remove(tabId);
+      }
+    } catch {}
+    finally {
+      chrome.tabs.onActivated.removeListener(activated);
+      chrome.tabs.onRemoved.removeListener(removed);
+      id = undefined;
+    }
   }
   function activated(info) {
+    if (!created) activatedIds.add(info.tabId);
     if (info.tabId === id) {
-      // The user took control. Never close or navigate this tab again.
-      release(false);
+      relinquished = true;
+      void release(false);
       port.disconnect();
     }
   }
   function removed(tabId) {
-    if (tabId === id) { release(false); port.disconnect(); }
+    if (tabId === id) { relinquished = true; void release(false); port.disconnect(); }
   }
-  port.onDisconnect.addListener(() => release(true));
-  port.onMessage.addListener(() => {}); // Connection heartbeat.
+  chrome.tabs.onActivated.addListener(activated);
+  chrome.tabs.onRemoved.addListener(removed);
+  port.onDisconnect.addListener(() => { void release(true); });
+  port.onMessage.addListener(async msg => {
+    if (msg?.type !== "navigate" || typeof msg.requestId !== "number") return;
+    const reply = ok => { try { port.postMessage({requestId: msg.requestId, ok}); } catch {} };
+    try {
+      if (!owns()) { reply(false); return; }
+      const url = new URL(msg.url);
+      if (url.href !== "about:blank" &&
+          (url.origin !== "https://www.instagram.com" || url.username || url.password)) {
+        reply(false); return;
+      }
+      const tab = await chrome.tabs.get(id);
+      if (!owns() || tab.active || tab.incognito) { reply(false); return; }
+      // Chrome does not expose a conditional/atomic inactive-tab navigation.
+      // No await occurs between the last ownership check and dispatch.
+      await chrome.tabs.update(tab.id, {url: url.href});
+      reply(owns());
+    } catch { reply(false); }
+  });
   void (async () => {
     const tab = await chrome.tabs.create({windowId: port.sender.tab.windowId,
       url: "about:blank", active: false});
     id = tab.id;
-    if (closed || tab.incognito || tab.active) throw new Error();
+    created = true;
+    if (tab.active || activatedIds.has(id)) relinquished = true;
+    activatedIds.clear();
+    if (closed || tab.incognito || relinquished) throw new Error();
     workers.set(id, port.sender.documentId);
-    chrome.tabs.onActivated.addListener(activated);
-    chrome.tabs.onRemoved.addListener(removed);
+    const current = await chrome.tabs.get(id);
+    if (!owns() || current.active) { relinquished = true; throw new Error(); }
     await chrome.tabs.update(id, {muted: true});
-    if (!closed) port.postMessage({id});
-  })().catch(() => { release(true); port.disconnect(); });
+    if (owns()) port.postMessage({id});
+    else throw new Error();
+  })().catch(() => {
+    if (id === undefined) {
+      chrome.tabs.onActivated.removeListener(activated);
+      chrome.tabs.onRemoved.removeListener(removed);
+    }
+    void release(true);
+    try { port.disconnect(); } catch {}
+  });
 });

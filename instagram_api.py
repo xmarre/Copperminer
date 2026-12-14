@@ -576,6 +576,10 @@ class Client:
 
             result = command("capture/prepare", {"kind": kind, "value": value, "detail": detail})
             if result.get("state") != "ready":
+                if result.get("reason") == "rejected":
+                    raise Intervention("Instagram rejected a metadata request. Capture stopped.")
+                if result.get("reason") == "limit":
+                    raise Intervention("Browser capture reached its response limit.")
                 raise Intervention("Select the exact target in Chrome before starting capture.")
             automatic = result.get("automatic") is True
             if automatic:

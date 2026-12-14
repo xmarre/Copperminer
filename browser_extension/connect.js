@@ -372,14 +372,20 @@ function renderCapture(s) {
 }
 
 async function ensureWorker(c) {
-  if (c.worker) return;
+  if (c.worker && c.workerId != null) return;
+  if (c.worker) throw new Error("worker");
   const port = chrome.runtime.connect({name: "copperminer-worker"});
   c.worker = port;
+  c.workerGeneration = (c.workerGeneration || 0) + 1;
+  c.workerRequests = new Map();
   await new Promise((resolve, reject) => {
     port.onDisconnect.addListener(() => {
       if (c.worker === port) {
         c.worker = null;
         c.workerId = null;
+        c.workerGeneration++;
+        for (const finish of c.workerRequests.values()) finish(false);
+        c.workerRequests.clear();
         c.guard?.close();
         c.guard = null;
         void c.capture?.fail(c.restricted || "worker");
@@ -387,13 +393,35 @@ async function ensureWorker(c) {
       }
       reject(new Error("worker"));
     });
-    port.onMessage.addListener(({id}) => {
-      if (c.closed || c.worker !== port) return reject(new Error("worker"));
+    port.onMessage.addListener(({id, requestId, ok}) => {
+      if (requestId !== undefined) {
+        c.workerRequests.get(requestId)?.(ok === true);
+        return;
+      }
+      if (c.closed || c.worker !== port || !Number.isInteger(id)) return reject(new Error("worker"));
       c.workerId = id;
       c.guard = new WorkerRestrictionGuard(c, id);
       resolve();
     });
   });
+}
+
+async function workerNavigate(c, generation, url) {
+  if (c.closed || c.restricted || !c.worker || c.workerGeneration !== generation)
+    throw new Error(c.restricted || "worker");
+  const requestId = c.workerSequence = (c.workerSequence || 0) + 1;
+  const ok = await new Promise(resolve => {
+    const finish = value => {
+      clearTimeout(timeout);
+      c.workerRequests.delete(requestId);
+      resolve(value);
+    };
+    const timeout = setTimeout(() => finish(false), 10000);
+    c.workerRequests.set(requestId, finish);
+    try { c.worker.postMessage({type: "navigate", requestId, url}); } catch { finish(false); }
+  });
+  if (!ok || c.closed || c.restricted || c.workerGeneration !== generation)
+    throw new Error(c.restricted || "worker");
 }
 
 async function releaseDebugger(c) {
@@ -411,6 +439,9 @@ async function disposeCapture(c, reuse = false) {
   if (c.closed && c.worker) {
     c.guard?.close();
     c.guard = null;
+    c.workerGeneration++;
+    for (const finish of c.workerRequests.values()) finish(false);
+    c.workerRequests.clear();
     c.worker.disconnect();
     c.worker = null;
     c.workerId = null;
