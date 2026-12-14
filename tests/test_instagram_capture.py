@@ -655,7 +655,10 @@ class BrowserCaptureIntegration(unittest.TestCase):
                         wait_for(lambda: any(page.url == ROOT for page in context.pages), 5)
                         capture_page = next(page for page in context.pages if page.url == ROOT)
                         focus_session = context.new_cdp_session(capture_page)
-                        focus_session.send("Emulation.setFocusEmulationEnabled", {"enabled": False})
+                        def clear_emulated_focus(_page=None):
+                            focus_session.send("Emulation.setFocusEmulationEnabled", {"enabled": False})
+                        capture_page.on("load", clear_emulated_focus)
+                        clear_emulated_focus()
                         self.assertEqual(helper.evaluate("activations"), [])
                         # Browse an unrelated tab with normal background timer policy.
                         foreground = context.new_page()

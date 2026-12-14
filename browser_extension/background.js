@@ -62,6 +62,7 @@ chrome.runtime.onConnect.addListener(port => {
   if (port.name !== "copperminer-worker" ||
       port.sender?.url !== chrome.runtime.getURL("connect.html")) return;
   let closed = false, relinquished = false, id, created = false;
+  let releasing = false;
   const activatedIds = new Set();
 
   function owns() {
@@ -70,7 +71,8 @@ chrome.runtime.onConnect.addListener(port => {
   }
   async function release(remove) {
     closed = true;
-    if (id === undefined) return;
+    if (id === undefined || releasing) return;
+    releasing = true;
     const tabId = id;
     workers.delete(tabId);
     // Keep observing activation until the last removal decision. Never

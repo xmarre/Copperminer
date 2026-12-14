@@ -451,6 +451,7 @@ class WorkerRestrictionGuard {
     this.target = {tabId};
     this.frame = null;
     this.pending = new Map();
+    this.inflight = new Set();
     this.reads = new Map();
     this.closed = false;
     this.event = (source, method, params) => {
@@ -476,6 +477,12 @@ class WorkerRestrictionGuard {
     } else if (method === "Page.navigatedWithinDocument" && p.frameId === this.frame) {
       if (/\/(?:accounts\/login|challenge|checkpoint|two_factor)(?:\/|$)/.test(p.url))
         this.reject();
+    } else if (method === "Network.requestWillBeSent") {
+      if (p.frameId === this.frame && (!p.type || ["XHR", "Fetch"].includes(p.type)) &&
+          captureMetadataURL(p.request?.url)) {
+        if (this.inflight.size >= 256) { this.reject("limit"); return; }
+        this.inflight.add(p.requestId);
+      }
     } else if (method === "Network.responseReceived") {
       const r = p.response;
       if (p.frameId !== this.frame ||
@@ -487,9 +494,12 @@ class WorkerRestrictionGuard {
       if (this.pending.size >= 256) { this.reject("limit"); return; }
       this.pending.set(p.requestId, true);
     } else if (method === "Network.loadingFailed") {
+      this.inflight.delete(p.requestId);
       this.pending.delete(p.requestId);
-    } else if (method === "Network.loadingFinished" && this.pending.delete(p.requestId)) {
-      if (p.encodedDataLength <= CAPTURE_MAX_BODY) void this.read(p.requestId);
+    } else if (method === "Network.loadingFinished") {
+      this.inflight.delete(p.requestId);
+      if (this.pending.delete(p.requestId) && p.encodedDataLength <= CAPTURE_MAX_BODY)
+        void this.read(p.requestId);
     }
   }
 
@@ -519,13 +529,14 @@ class WorkerRestrictionGuard {
   async drain() {
     const deadline = Date.now() + 20000;
     while (!this.closed && !this.c.closed && !this.c.restricted &&
-           (this.pending.size || this.reads.size) && Date.now() < deadline)
+           (this.inflight.size || this.pending.size || this.reads.size) && Date.now() < deadline)
       await new Promise(resolve => setTimeout(resolve, 100));
     return !this.closed && !this.c.closed && !this.c.restricted &&
-      !this.pending.size && !this.reads.size;
+      !this.inflight.size && !this.pending.size && !this.reads.size;
   }
 
   reset() {
+    this.inflight.clear();
     this.pending.clear();
     this.frame = null;
   }
@@ -1038,7 +1049,12 @@ class BrowserCapture {
           viewport: root.clientHeight, bottom: root.scrollTop + root.clientHeight >= root.scrollHeight - 4};
       },
     });
-    if (!this.ownsWorker() || results[0]?.result?.revoked) throw new Error("worker");
+    if (!this.ownsWorker()) throw new Error("worker");
+    if (results[0]?.result?.revoked) {
+      // The renderer refused the mutation. Do not retry it on a focused
+      // document or infer that the collection has reached its end.
+      throw new Error("worker");
+    }
     if (results.length !== 1 || results[0].documentId !== identity.documentId) throw new Error("scope");
     return results[0].result;
   }
