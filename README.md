@@ -177,15 +177,21 @@ archive index code processes the captured representations.
    exposed on the profile. Select the resulting albums and download.
 4. For additional profiles, enter their URLs in Copperminer and discover
    again. No manual capture buttons or new pairing are required while the
-   connection is active.
+   connection is active. If profile pagination stalls in an inactive tab,
+   reconnect with **Use a separate visible Chrome window** enabled. Keep
+   the dedicated window visible and do not browse in it. The site can still
+   withhold older pages or metadata.
 
 If automatic navigation is not enabled at pairing, manual capture remains
 available for the exact target page. The selected tab and connection page
 must remain open. With automatic navigation enabled, the extension creates
-one muted inactive tab in the connection window. Leave that worker tab in
-the background. Selecting it hands control to you and interrupts any active
-scan. Verified profile records can be retained when the original account
-document is still available. The extension releases the page between jobs
+one muted inactive tab in the connection window by default. Selecting that
+tab hands control to you. The optional visible mode creates a separate
+window with an active, muted worker tab. Adding another tab to that window,
+switching to another tab in it, or moving the worker relinquishes ownership.
+Keep the visible window unobscured. Neither mode navigates your existing
+browsing tabs. Verified profile records can be retained when the original
+account document is still available. The extension releases the page between jobs
 and closes its worker at disconnect. Chrome displays its debugging notice
 during capture. It scrolls the actual collection container and can re-enter
 a stalled boundary when Instagram indicates more pages. Background
@@ -227,7 +233,14 @@ Proof-miss reasons are included in diagnostics. Expired media URLs trigger
 a targeted refresh rather than a full profile rescan. If the site no longer
 delivers the media, or returns an access restriction, the entry or job is reported
 incomplete. Normal Stop retains already verified capture records when possible.
+The local bridge polls and acknowledges commands in the extension service
+worker. Lost loopback acknowledgements can be retried without repeating site
+navigation. If the local connection ends during a download, start Download
+again and pair Chrome with the same account and automatic navigation enabled.
+The existing discovery plan and verified files can be reused. Access
+restrictions and identity changes still require fresh discovery.
 Diagnostics report unique indexed entries by collection, pagination coverage,
+document visibility, rendered tile counts and recognized pagination signals,
 navigation and quiet time, response and attachment counts, lease recoveries,
 unmatched tagged metadata, detail requests, changed selections, archive hits,
 transfer and verification time. Failure diagnostics identify the capture stage.

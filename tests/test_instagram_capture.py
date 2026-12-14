@@ -4,11 +4,13 @@ import io
 import json
 import os
 import re
+import socket
 import tempfile
 import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -250,6 +252,67 @@ class CapturePlan(unittest.TestCase):
                 self.assertTrue(any("Posts · 1 entries · 1 saved" in call.args[0]
                                     for call in self.c.log.call_args_list))
 
+    def test_transport_loss_resumes_same_plan_but_restriction_blocks(self):
+        self.c.stop = None
+        self.c.transfer_seconds = self.c.verify_seconds = 0
+        self.c.automatic_capture = True
+        self.c.capture.return_value = dict(snapshot([
+            {"category": "Posts", "key": "", "item": photo(n)} for n in (11, 12, 13)
+        ]), automatic=True)
+        plan = discover_capture(self.c, ROOT, "Profile", "example", "")["_instagram"]
+        self.addCleanup(plan["captured"].close)
+        calls = []
+        mode = "transport"
+
+        @contextmanager
+        def job(*args):
+            yield self.c
+
+        def detail(client, plan, category, key, post):
+            calls.append(post["pk"])
+            if mode == "transport" and post["pk"] == "12":
+                raise api.CaptureTransportLost("fixture transport interruption")
+            if mode == "restricted":
+                raise api.Intervention("fixture access rejection")
+            return dict(post, _capture_detail=True)
+
+        with tempfile.TemporaryDirectory() as output, patch("instagram_archive.job", job), patch(
+            "instagram_capture.refresh_captured", side_effect=detail
+        ), patch("instagram_media.fetch", side_effect=lambda client, row, path:
+                 Image.new("RGB", (64, 64)).save(path, format="JPEG")):
+            selected = [("Posts", "ig:Posts:", [])]
+            logs = []
+            def run():
+                archive.download(ROOT, selected, output, logs.append, plan, bridge.CAPTURE_SOURCE)
+            with self.assertRaises(api.CaptureTransportLost):
+                run()
+            self.assertNotIn("blocked", plan)
+            self.assertEqual(len(list(Path(output).rglob("*.jpg"))), 1)
+            self.assertTrue(any("same account" in line for line in logs))
+            mode = "resume"
+            self.c.scope = "other-account"
+            with self.assertRaisesRegex(api.Error, "account changed"):
+                run()
+            self.assertEqual(calls, ["11", "12"])
+            self.c.scope = plan["scope"]
+            self.c.automatic_capture = False
+            with self.assertRaisesRegex(api.Error, "automatic navigation"):
+                run()
+            self.c.automatic_capture = True
+            run()
+            self.assertEqual(calls, ["11", "12", "12", "13"])
+            self.assertEqual(len(list(Path(output).rglob("*.jpg"))), 3)
+            # A service restriction on a newly captured row is still a
+            # hard stop, not reconnect/resume.
+            plan["captured"].add([{"category": "Posts", "key": "", "item": photo(14)}])
+            mode = "restricted"
+            with self.assertRaisesRegex(api.Intervention, "access rejection"):
+                archive.download(ROOT, selected, output, logs.append, plan,
+                                 bridge.CAPTURE_SOURCE, quick=False)
+            self.assertIn("blocked", plan)
+            with self.assertRaisesRegex(api.Intervention, "Discover Galleries"):
+                run()
+
     def test_incomplete_detail_cannot_authorize_reuse(self):
         post = photo(11)
         record = {"category": "Posts", "item": dict(post, _capture_detail=True)}
@@ -430,6 +493,168 @@ class BrowserCaptureIntegration(unittest.TestCase):
             finally:
                 context.close()
 
+
+    def test_visible_worker_paginates_and_relay_retries_local_delivery(self):
+        from playwright.sync_api import sync_playwright
+
+        bridge.disconnect()
+        self.addCleanup(bridge.disconnect)
+        extension = Path(__file__).resolve().parents[1] / "browser_extension"
+        logs, requests_seen, navigation = [], [], []
+        stop = threading.Event()
+        dropped = set()
+        lock = threading.Lock()
+        original_send = bridge.Handler.send_json
+
+        def drop_once(handler, status, value):
+            # The server accepts the command/result, but the relay never
+            # receives its HTTP response. Only the local delivery is retried.
+            eligible = (status == 200 and
+                        ((handler.path == "/poll" and value.get("request")) or
+                         handler.path == "/result"))
+            with lock:
+                drop = eligible and handler.path not in dropped
+                if drop:
+                    dropped.add(handler.path)
+            if drop:
+                handler.close_connection = True
+                try:
+                    handler.connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                return
+            return original_send(handler, status, value)
+
+        bootstrap = {"define": [
+            ["PolarisViewer", [], {"id": "9", "data": {"id": "9"}}, 1],
+            ["XIGSharedData", [], {"native": {"config": {"viewerId": "9"}}}, 2],
+        ]}
+        payloads = {
+            "first": {"data": {"timeline": {"edges": [{"node": photo(111)}],
+                                            "page_info": {"has_next_page": True}}}},
+            "next": {"data": {"timeline": {"edges": [{"node": photo(211)}],
+                                           "page_info": {"has_next_page": False}}}},
+        }
+
+        with tempfile.TemporaryDirectory() as profile, sync_playwright() as pw:
+            context = pw.chromium.launch_persistent_context(
+                profile, channel="chromium", headless=True,
+                args=[f"--disable-extensions-except={extension}",
+                      f"--load-extension={extension}"],
+            )
+            try:
+                def reject_external(r):
+                    from urllib.parse import urlsplit
+                    url = urlsplit(r.request.url)
+                    if url.scheme not in ("http", "https") or url.hostname == "127.0.0.1":
+                        r.continue_()
+                    else:
+                        r.abort()
+
+                def route(r):
+                    from urllib.parse import urlsplit
+                    path = urlsplit(r.request.url).path
+                    if path == "/api/graphql":
+                        name = r.request.post_data
+                        requests_seen.append(name)
+                        r.fulfill(status=200, content_type="application/json",
+                                  body=json.dumps(payloads[name]))
+                        return
+                    navigation.append(path)
+                    content = '<main>Selected account</main>'
+                    if path == "/example/":
+                        content = (
+                            '<main><a href="/p/B111/">First</a><div style="height:1800px"></div></main>'
+                            "<script>const req=n=>fetch('/api/graphql',{method:'POST',body:n});"
+                            "req('first');let sent=false;"
+                            "function next(){if(!sent&&!document.hidden&&scrollY+innerHeight>=document.documentElement.scrollHeight-4)"
+                            "{sent=true;req('next');}}"
+                            "addEventListener('scroll',next);document.addEventListener('visibilitychange',next);"
+                            "</script>"
+                        )
+                    r.fulfill(status=200, content_type="text/html",
+                              body="<html><body>" + content + '<script type="application/json">'
+                                   + json.dumps(bootstrap) + "</script></body></html>")
+
+                context.route("**/*", reject_external)
+                context.route("https://www.instagram.com/**", route)
+                context.add_cookies([{"name": "ds_user_id", "value": "9", "domain": ".instagram.com",
+                                      "path": "/", "secure": True}])
+                tab = context.new_page()
+                tab.goto(api.WEB)
+                worker = context.service_workers[0] if context.service_workers else context.wait_for_event("serviceworker")
+                helper = context.new_page()
+                helper.goto("chrome-extension://" + worker.url.split("/")[2] + "/connect.html")
+                helper.locator("#tab option").first.wait_for(state="attached")
+                helper.locator("#tab").select_option(index=0)
+
+                def wait_for(predicate, seconds=35):
+                    deadline = time.monotonic() + seconds
+                    while time.monotonic() < deadline:
+                        if predicate():
+                            return
+                        helper.wait_for_timeout(50)
+                    self.fail("Visible capture did not complete: " + repr(logs[-8:]))
+
+                with ThreadPoolExecutor(max_workers=1) as pool, patch.object(
+                    bridge.Handler, "send_json", drop_once
+                ):
+                    future = pool.submit(archive.discover, ROOT + "posts/", logs.append, stop,
+                                         bridge.CAPTURE_SOURCE)
+                    try:
+                        wait_for(lambda: any(re.fullmatch(r"\d+:[A-Za-z0-9_-]{32}", s) for s in logs))
+                        code = next(s for s in logs if re.fullmatch(r"\d+:[A-Za-z0-9_-]{32}", s))
+                        helper.locator("#code").fill(code)
+                        helper.locator("#automatic").check()
+                        helper.locator("#visible").check()
+                        helper.locator("#connect").click()
+                        wait_for(lambda: helper.evaluate("connection?.workerVisible === true") or future.done())
+                        if future.done():
+                            future.result()
+                        state = helper.evaluate("""async () => {
+                            const tab = await chrome.tabs.get(connection.workerId);
+                            const original = await chrome.tabs.get(connection.tab);
+                            return {active:tab.active, muted:tab.mutedInfo.muted,
+                                    separate:tab.windowId !== original.windowId};
+                        }""")
+                        self.assertEqual(state, {"active": True, "muted": True, "separate": True})
+                        wait_for(lambda: any(p.url == ROOT for p in context.pages) or future.done())
+                        if future.done():
+                            future.result()
+                        scan = next(p for p in context.pages if p.url == ROOT)
+                        scan.bring_to_front()
+                        scan.wait_for_function("!document.hidden", timeout=10000)
+                        wait_for(future.done)
+                        plan = future.result()["_instagram"]
+                        try:
+                            self.assertEqual([x["pk"] for x in plan["captured"]["Posts:"]], ["111", "211"])
+                            self.assertEqual(requests_seen, ["first", "next"])
+                            self.assertEqual(navigation, ["/", "/example/"])
+                            self.assertTrue(any("Posts: pagination-end" in s for s in logs))
+                            self.assertTrue(any(re.search(r"visibleSamples=[1-9]", s) for s in logs))
+                            self.assertEqual(dropped, {"/poll", "/result"})
+                            self.assertEqual(tab.url, api.WEB)
+                            self.assertEqual(worker.evaluate("leases.size"), 0)
+                            # Adding a tab to the dedicated window relinquishes
+                            # the worker without deleting user-owned tabs.
+                            owned = helper.evaluate("connection.workerId")
+                            added = helper.evaluate("""async () => {
+                                const tab = await chrome.tabs.create({windowId:connection.workerWindowId,
+                                    url:"about:blank", active:true});
+                                return tab.id;
+                            }""")
+                            wait_for(lambda: helper.evaluate("connection.workerId === null"))
+                            self.assertTrue(helper.evaluate("""async ([a,b]) => {
+                                const old = await chrome.tabs.get(a), added = await chrome.tabs.get(b);
+                                return old.windowId === added.windowId && added.active;
+                            }""", [owned, added]))
+                        finally:
+                            plan["captured"].close()
+                    finally:
+                        stop.set()
+                        bridge.disconnect()
+            finally:
+                context.close()
 
     def test_automatic_navigation_reuses_connection_for_multiple_profiles(self):
         from playwright.sync_api import sync_playwright

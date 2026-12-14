@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 from instagram_api import (
     WEB,
     Client,
+    CaptureTransportLost,
     Error,
     Expired,
     Intervention,
@@ -658,7 +659,7 @@ class Archive:
         # lookahead. A rejected request invalidates queued browser work.
         with self.browser_lock:
             if self.blocked:
-                raise Intervention(str(self.blocked))
+                raise self.blocked
             check(self.c.stop)
             start = time.monotonic()
             self.detail_requests += 1
@@ -994,6 +995,8 @@ def download(
             if plan.get("capture"):
                 if getattr(c, "capture_mode", False) is not True:
                     raise Error("Select Browser capture to download captured media.")
+                if plan.get("automatic") and getattr(c, "automatic_capture", None) is False:
+                    raise Error("Reconnect Chrome with automatic navigation enabled to resume these captured collections.")
             elif "user" in plan:
                 current = c.profile(plan["user"]["username"])
                 if pk(current) != pk(plan["user"]):
@@ -1035,6 +1038,11 @@ def download(
                 log(
                     f"Instagram finished. {archive.saved} saved, {archive.reused} reused, {archive.skipped} filtered."
                 )
+    except CaptureTransportLost:
+        log("Instagram download interrupted by the local browser connection. Completed files remain "
+            "in the archive. Start Download again and pair Chrome with the same account to resume "
+            "the existing captured collections.")
+        raise
     except Intervention as exc:
         original_plan["blocked"] = str(exc)
         log("Instagram download incomplete. Any completed files remain in the archive.")
