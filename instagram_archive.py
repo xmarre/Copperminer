@@ -169,6 +169,12 @@ def discover(url, log, stop=None, source="", polite=False):
             plan["user"] = {"pk": uid, "username": user["username"]}
             tree["name"] = "@" + user["username"]
             check_access(c, user)
+            if not c.viewer and kind == "Profile":
+                log(
+                    "Public session uses unauthenticated HTTP requests. Older posts may be unavailable. "
+                    "Select Browser capture for signed-in Chrome acquisition, including stories, highlights, "
+                    "tagged posts and the separate Reels feed."
+                )
             if kind == "Stories":
                 add("Stories", detail)
             elif detail:
@@ -180,9 +186,6 @@ def discover(url, log, stop=None, source="", polite=False):
                 ):
                     add(category)
                 if not c.viewer:
-                    log(
-                        "Public session. Sign in for stories, highlights, tagged posts and the separate Reels feed."
-                    )
                     plan["incomplete"] = False
                     return tree
                 group = dict(
@@ -1008,4 +1011,5 @@ def download(
                 )
     except Intervention as exc:
         original_plan["blocked"] = str(exc)
+        log("Instagram download incomplete. Any completed files remain in the archive.")
         raise

@@ -61,6 +61,11 @@ def save_settings(settings):
     with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
         json.dump(settings, f, indent=2)
 
+def persistent_instagram_mode(mode):
+    # Remember explicit browser-capture selection, not cookie import sources.
+    return "Browser capture" if mode == "Browser capture" else "Public"
+
+
 def compute_child_hash(subcats, albums):
     """Return a stable hash for the discovered subcats/albums list."""
     h = hashlib.sha1()
@@ -4639,7 +4644,10 @@ class GalleryRipperApp(tb.Window):
         ttk.Button(urlf, text="History", command=self.show_history).pack(side="left", padx=(5, 0))
 
         ig = ttk.Frame(control_frame)
-        self.ig_mode = tk.StringVar(value="Public")
+        self.ig_mode = tk.StringVar(
+            value=persistent_instagram_mode(settings.get("instagram_session"))
+        )
+        self.ig_mode.trace_add("write", self.save_instagram_session_preference)
         self.ig_file = ""
         self.ig_sidecars = tk.BooleanVar(value=False)
         ttk.Label(ig, text="Instagram session").pack(side="left")
@@ -5579,6 +5587,18 @@ class GalleryRipperApp(tb.Window):
             raise RuntimeError(f"Browser support installation failed: {exc}") from exc
         importlib.invalidate_caches()
         self.thread_safe_log("Browser support installed.")
+
+    def save_instagram_session_preference(self, *_):
+        current = load_settings()
+        mode = persistent_instagram_mode(self.ig_mode.get())
+        if current.get("instagram_session", "Public") == mode:
+            return
+        current["instagram_session"] = mode
+        try:
+            save_settings(current)
+        except OSError:
+            self.log("Could not save Instagram session preference.")
+
 
     def instagram_browser_setup(self):
         folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "browser_extension")

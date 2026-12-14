@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Remember the explicit Browser capture selection across application restarts without saving credentials or cookie paths. Pairing and automatic-navigation consent remain session-scoped.
+- Explain the limits of unauthenticated profile pagination. Report non-JSON public pagination responses as incomplete, retain completed archive files and direct the user to signed-in Browser capture after resolving access requirements.
+
 ## 0.4.16 — 2026-12-14
 
 - Reload the unpacked Chrome extension after updating (protocol 7, extension 1.4.0).
