@@ -441,6 +441,7 @@ class BrowserCaptureIntegration(unittest.TestCase):
                               helper.locator("#captureStatus").inner_text())
 
                 with ThreadPoolExecutor(max_workers=1) as pool, patch.object(api, "PACER", Mock()):
+                    start = time.monotonic()
                     future = pool.submit(archive.discover, ROOT, logs.append, stop,
                                          bridge.CAPTURE_SOURCE)
                     try:
@@ -448,11 +449,16 @@ class BrowserCaptureIntegration(unittest.TestCase):
                         code = next(s for s in logs if re.fullmatch(r"\d+:[A-Za-z0-9_-]{32}", s))
                         helper.locator("#code").fill(code)
                         helper.locator("#automatic").check()
+                        helper.evaluate("""() => {
+                            window.activations = [];
+                            chrome.tabs.onActivated.addListener(({tabId}) => activations.push(tabId));
+                        }""")
                         helper.locator("#connect").click()
                         # From here, no browser clicks, scrolls or navigation
                         # are performed by the test.
                         wait_for(future.done)
                         first = future.result()["_instagram"]
+                        print("discovery", time.monotonic()-start,flush=True)
                         self.assertEqual(first["user"]["pk"], "57")
                         self.assertEqual(
                             {k: {v["pk"] for v in rows} for k, rows in first["captured"].items()},
@@ -460,6 +466,11 @@ class BrowserCaptureIntegration(unittest.TestCase):
                              "Tagged:": {"411"}, "Stories:": {"511"},
                              "Highlights:72": {"611"}},
                         )
+                        worker_id = helper.evaluate("connection.workerId")
+                        self.assertTrue(helper.evaluate("""async () => {
+                            const tab = await chrome.tabs.get(connection.workerId);
+                            return !tab.active && tab.mutedInfo.muted && tab.id !== connection.tab;
+                        }"""))
                         self.assertTrue(first["incomplete"])
                         self.assertEqual(navigation, ["/", "/example/", "/example/reels/",
                                                       "/example/tagged/", "/stories/example/",
@@ -495,10 +506,12 @@ class BrowserCaptureIntegration(unittest.TestCase):
                             api.PacedSession, "request", autospec=True, side_effect=cdn_request
                         ):
                             selected = [("Stories", "ig:Stories:", []), ("Posts", "ig:Posts:", [])]
+                            start = time.monotonic()
                             future = pool.submit(archive.download, ROOT, selected, output, logs.append,
                                                  first, bridge.CAPTURE_SOURCE)
                             wait_for(future.done)
                             future.result()
+                            print("download", time.monotonic()-start, [s for s in logs if "diagnostic" in s],flush=True)
                             self.assertEqual(len(list(Path(output).rglob("*.jpg"))), 5)
                             self.assertIn(CDN + "111-hi.jpg", transfers)
                             self.assertNotIn(CDN + "111.jpg", transfers)
@@ -513,6 +526,7 @@ class BrowserCaptureIntegration(unittest.TestCase):
                                              logs.append, stop, bridge.CAPTURE_SOURCE)
                         wait_for(future.done)
                         second = future.result()["_instagram"]
+                        self.assertEqual(helper.evaluate("connection.workerId"), worker_id)
                         self.assertEqual(second["user"]["pk"], "58")
                         self.assertEqual([x["pk"] for x in second["captured"]["Posts:"]], ["711"])
                         self.assertEqual(list(second["captured"]), ["Posts:"])
@@ -565,6 +579,8 @@ class BrowserCaptureIntegration(unittest.TestCase):
                                 currentCaptureIdentity = original; connection = previous;
                             }
                         }"""))
+                        self.assertEqual(tab.url, api.WEB)
+                        self.assertEqual(helper.evaluate("activations"), [])
                         first["captured"].close()
                         second["captured"].close()
                         interrupted["captured"].close()

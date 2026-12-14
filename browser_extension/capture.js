@@ -459,13 +459,13 @@ class BrowserCapture {
     this.detail = request.params.detail || "";
     this.identity = identity;
     this.render = render;
-    this.target = {tabId: connection.tab};
+    this.target = {tabId: this.automatic ? connection.workerId : connection.tab};
     this.state = "ready";
     this.reason = "";
     this.records = new Map();
     this.observations = 0;
     this.uniqueCount = 0;
-    this.stats = {responses: 0, bodies: 0, roots: 0, candidates: 0, normalized: 0, bootstrap: 0};
+    this.stats = {attachments: 0, navigations: 0, navigationMs: 0, settleMs: 0, parseMs: 0, responses: 0, bodies: 0, roots: 0, candidates: 0, normalized: 0, bootstrap: 0};
     this.pending = new Map();
     this.inflight = new Map();
     this.pagination = new Map();
@@ -494,12 +494,22 @@ class BrowserCapture {
     catch { return false; }
   }
 
-  async verify() {
+  verify() {
+    // Coalesce simultaneous response checks only within the same loader.
+    if (this.checking?.generation === this.generation) return this.checking.promise;
+    const check = {generation: this.generation, promise: this.verifyDocument()};
+    this.checking = check;
+    return check.promise.finally(() => {
+      if (this.checking === check) this.checking = null;
+    });
+  }
+
+  async verifyDocument() {
     try {
       if (this.closed || this.c.closed) return null;
       const tab = await chrome.tabs.get(this.target.tabId);
       const route = captureRoute(this, tab.url);
-      if (!route || tab.incognito) return null;
+      if (!route || tab.incognito || (this.automatic && (tab.active || this.c.workerId !== tab.id))) return null;
       const identity = await this.identity(this.c, this.viewer);
       if (this.closed || this.c.closed) return null;
       if (identity && (identity.changed || identity.viewer !== this.viewer)) {
@@ -515,37 +525,47 @@ class BrowserCapture {
     this.starting = true;
     this.render(this);
     try {
-      if (this.automatic) {
-        const initial = await this.identity(this.c, this.viewer);
-        if (!initial || initial.viewer !== this.viewer) throw new Error("account");
-      } else if (!(await this.verify())) throw new Error("account");
+      if (!this.automatic && !(await this.verify())) throw new Error("account");
       if (this.closed || this.c.closed || this.state !== "ready") return;
       chrome.debugger.onEvent.addListener(this.event);
       chrome.debugger.onDetach.addListener(this.detached);
-      this.port = chrome.runtime.connect({name: "copperminer-capture"});
-      this.attachPromise = new Promise((resolve, reject) => {
-        const port = this.port;
-        const timeout = setTimeout(() => reject(new Error("debugger")), 10000);
-        const listener = msg => {
-          if (msg.type !== "attached" && msg.type !== "failed") return;
-          clearTimeout(timeout);
-          port.onMessage.removeListener(listener);
-          if (msg.type === "attached") resolve();
-          else reject(new Error("debugger"));
-        };
-        port.onMessage.addListener(listener);
-        port.onDisconnect.addListener(() => {
-          clearTimeout(timeout);
-          reject(new Error("debugger"));
-          if (["recording", "finishing"].includes(this.state) && this.port === port)
-            void this.fail("debugger");
+      const previous = this.c.parked;
+      const reused = previous?.attached && previous.target.tabId === this.target.tabId;
+      if (reused) {
+        clearTimeout(previous.expiry);
+        this.c.parked = null;
+        this.port = previous.port;
+        previous.port = null;
+        await previous.dispose();
+      } else {
+        await releaseDebugger(this.c);
+        if (this.closed || this.c.closed) return;
+        this.stats.attachments++;
+        this.port = chrome.runtime.connect({name: "copperminer-capture"});
+        this.attachPromise = new Promise((resolve, reject) => {
+          const port = this.port;
+          const timeout = setTimeout(() => reject(new Error("debugger")), 10000);
+          const listener = msg => {
+            if (msg.type !== "attached" && msg.type !== "failed") return;
+            clearTimeout(timeout);
+            port.onMessage.removeListener(listener);
+            if (msg.type === "attached") resolve();
+            else reject(new Error("debugger"));
+          };
+          port.onMessage.addListener(listener);
+          port.onDisconnect.addListener(() => {
+            clearTimeout(timeout);
+            reject(new Error("debugger"));
+            if (["recording", "finishing"].includes(this.state) && this.port === port)
+              void this.fail("debugger");
+          });
+          port.postMessage({type: "attach", automatic: this.automatic, tabId: this.target.tabId});
         });
-        port.postMessage({type: "attach", tabId: this.target.tabId});
-      });
-      await this.attachPromise;
+        await this.attachPromise;
+      }
       this.attached = true;
       if (this.closed || this.c.closed || this.state !== "ready") { await this.detach(); return; }
-      await chrome.debugger.sendCommand(this.target, "Page.enable");
+      if (!reused) await chrome.debugger.sendCommand(this.target, "Page.enable");
       if (this.closed || this.c.closed || this.state !== "ready") { await this.detach(); return; }
       const tree = await chrome.debugger.sendCommand(this.target, "Page.getFrameTree");
       if (this.closed || this.c.closed || this.state !== "ready") { await this.detach(); return; }
@@ -553,7 +573,7 @@ class BrowserCapture {
       this.loader = tree.frameTree.frame.loaderId;
       this.route = this.automatic ? null : captureRoute(this, tree.frameTree.frame.url);
       if (!this.automatic && !this.route) throw new Error("scope");
-      await chrome.debugger.sendCommand(this.target, "Network.enable", {
+      if (!reused) await chrome.debugger.sendCommand(this.target, "Network.enable", {
         maxTotalBufferSize: 24 * 1024 * 1024,
         maxResourceBufferSize: CAPTURE_MAX_BODY,
       });
@@ -662,6 +682,7 @@ class BrowserCapture {
           current.route.category !== record.route.category || current.route.key !== record.route.key ||
           record.generation !== this.generation || this.closed ||
           !["recording", "finishing"].includes(this.state)) return;
+      const started = performance.now();
       this.stats.bodies++;
       for (const root of captureParse(text)) {
         this.stats.roots++;
@@ -676,6 +697,7 @@ class BrowserCapture {
             if (this.accepting(record.generation)) this.acceptProfile(user, unavailable);
           }, record.generation);
       }
+      this.stats.parseMs += Math.round(performance.now() - started);
       this.render(this);
     } catch (e) {
       if (e.message === "limit" || e.message === "conflict") void this.fail(e.message);
@@ -801,9 +823,10 @@ class BrowserCapture {
     this.pending.clear();
     this.inflight.clear();
     this.pagination.delete(expected.category + ":" + expected.key);
-    // Keep the browsing tab visible so the site's normal layout and
-    // lazy-loaded collections can run. This does not change window focus.
-    await chrome.tabs.update(this.target.tabId, {url, active: true});
+    const tab = await chrome.tabs.get(this.target.tabId);
+    if (!this.active() || tab.active || this.c.workerId !== tab.id) throw new Error("worker");
+    this.stats.navigations++;
+    await chrome.tabs.update(tab.id, {url});
     const deadline = Date.now() + 30000;
     while (this.active() && Date.now() < deadline) {
       const tab = await chrome.tabs.get(this.target.tabId);
@@ -817,7 +840,7 @@ class BrowserCapture {
           return identity;
         }
       }
-      await this.delay(250);
+      await this.delay(100);
     }
     throw new Error("navigation");
   }
@@ -856,7 +879,17 @@ class BrowserCapture {
     return results[0].result;
   }
 
-  async settle() {
+  async timed(field, operation) {
+    const start = performance.now();
+    try { return await operation(); }
+    finally { this.stats[field] += Math.round(performance.now() - start); }
+  }
+
+  settle() {
+    return this.timed("settleMs", () => this.waitQuiet());
+  }
+
+  async waitQuiet() {
     // Network responses remain bound to the current loader and account.
     // Wait for pending media responses before moving to another collection.
     const deadline = Date.now() + 20000;
@@ -868,17 +901,18 @@ class BrowserCapture {
         quiet = Date.now();
       }
       if (Date.now() - quiet >= 1600) return true;
-      await this.delay(250);
+      await this.delay(100);
     }
     return false;
   }
 
   async scanPage(url, scrolling) {
-    const identity = await this.navigate(url);
+    const identity = await this.timed("navigationMs", () => this.navigate(url));
     const route = identity.route;
     const key = route.category + ":" + route.key;
     if (!await this.settle()) { this.coverage[key] = "network-busy"; return []; }
-    if (!await this.readBootstrap(identity)) throw new Error("scope");
+    if (!await this.timed("parseMs", () => this.readBootstrap(identity))) throw new Error("scope");
+    this.bootstrapGeneration = this.generation;
     const links = new Set();
     let stable = 0, signature = "", stalled = 0;
     while (this.active()) {
@@ -994,7 +1028,8 @@ class BrowserCapture {
       const identity = await this.verify();
       if (!identity) { await this.fail("account"); return; }
       const generation = this.generation;
-      const route = await this.readBootstrap(identity);
+      const route = this.automatic && this.bootstrapGeneration === generation ? identity.route :
+        await this.timed("parseMs", () => this.readBootstrap(identity));
       if (!route) { await this.fail("scope"); return; }
       const final = await this.verify();
       if (!final || final.documentId !== identity.documentId) { await this.fail("account"); return; }
@@ -1009,7 +1044,12 @@ class BrowserCapture {
       const snapshot = {state: "finished", viewer: this.viewer, user: this.user,
         automatic: this.automatic, stats: {...this.stats}, coverage: {...this.coverage},
         stopReason: this.stopReason};
-      await this.detach();
+      if (this.automatic && this.kind === "Post" && this.attached) {
+        this.c.parked = this;
+        this.expiry = setTimeout(() => {
+          if (this.c.parked === this) void releaseDebugger(this.c);
+        }, 15000);
+      } else await this.detach();
       if (this.closed || this.c.closed || this.state !== "finishing") return;
       this.snapshot = {...snapshot, records: this.drain()};
       this.state = "finished";

@@ -338,6 +338,11 @@ class Client:
         self.tokens = None
 
     def close(self):
+        if getattr(self, "_release_capture", False):
+            try:
+                self.bridge.request("capture/release", False, {}, None, self.viewer)
+            except instagram_bridge.BridgeError:
+                instagram_bridge.disconnect()
         for session in (self.web, self.files):
             session.cookies.clear()
             session.close()
@@ -603,12 +608,17 @@ class Client:
                 if new_state in ("finished", "failed"):
                     stats = result.get("stats")
                     fields = ("responses", "bodies", "roots", "bootstrap", "candidates", "normalized")
+                    if isinstance(stats, dict):
+                        fields += tuple(k for k in ("attachments", "navigations", "navigationMs",
+                                                    "settleMs", "parseMs") if k in stats)
                     if isinstance(stats, dict) and all(type(stats.get(key)) is int and
                             0 <= stats[key] <= 10**9 for key in fields):
                         self.log("Capture diagnostics: " + ", ".join(
                             f"{key}={stats[key]}" for key in fields))
                 if new_state == "finished":
                     retain_connection = True
+                    if automatic and kind == "Post":
+                        self._release_capture = True
                     result.pop("records", None)
                     result["index"] = index
                     handed_off = True
@@ -620,6 +630,7 @@ class Client:
                     # profile can be tried without pairing again.
                     retain_connection = automatic and reason in ("empty", "cancelled")
                     messages = {
+                        "worker": "Background tab closed or selected. Capture stopped.",
                         "scope": "The selected tab left the capture target.",
                         "account": "Chrome account identity changed or could not be verified.",
                         "limit": "Capture reached its response or memory limit.",
