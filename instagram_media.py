@@ -6,6 +6,7 @@ import os
 import shutil
 import struct
 import subprocess
+import time
 from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
@@ -439,6 +440,11 @@ def video_measurements(path):
         return {}
 
 
+def file_generation(path):
+    stat = path.stat()
+    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+
+
 def characteristics(path):
     """Read the actual file. Never fill missing measurements from the API."""
     if path.suffix != ".mp4":
@@ -657,12 +663,17 @@ def transfer(client, item, base, minimum, *, verified=None, previous=None):
             or item.get("video_dash_manifest")
             or item.get("video_url")
         )
+        started = time.monotonic()
         if video:
             path, row = fetch_video(client, item, tmp)
         else:
             row, _ = choose(item)
             path = tmp / "media"
             fetch(client, row, path)
+        measuring = getattr(client, "capture_mode", False) is True
+        if measuring:
+            client.transfer_seconds += time.monotonic() - started
+            started = time.monotonic()
         try:
             ext = inspect_file(path, video, row.get("requires_audio"), minimum)
         except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
@@ -691,6 +702,14 @@ def transfer(client, item, base, minimum, *, verified=None, previous=None):
             if dest != base.with_suffix(ext):
                 client.log("Keeping an additional Instagram representation.")
             verified.update(info)
+        if measuring:
+            client.verify_seconds += time.monotonic() - started
         check(client.stop)
+        generation = file_generation(path) if verified is not None else None
         os.replace(path, dest)
+        if verified is not None:
+            published = file_generation(dest)
+            if published[:4] != generation[:4]:
+                raise Error("Instagram archive file changed during publication.")
+            verified["file_generation"] = published
         return dest
