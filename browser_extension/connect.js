@@ -104,7 +104,8 @@ async function metadata(command) {
       try { inspect(JSON.parse(text)); } catch {}
     }
     if (conflict || ids.size !== 1 || !ids.has(current)) return {error: "identity"};
-    return {status: 200, json: true, data: {source: "document", viewer: current}, retry_after: ""};
+    return {status: 200, json: true, data: {source: "document", viewer: current},
+      ...(command.localIdentity ? {documentUrl: location.href} : {}), retry_after: ""};
   }
   // The identity probe pins the account as well as the browser document.
   // Losing the identity cookie must stop requests, not relax the check.
@@ -309,7 +310,7 @@ $("form").addEventListener("submit", async event => {
   $("code").value = "";
   const c = {base: "http://127.0.0.1:" + Number(match[1]), token: match[2], tab, automatic: $("automatic").checked};
   try {
-    const paired = await local(c, "/pair", {protocol: 7});
+    const paired = await local(c, "/pair", {protocol: 8});
     c.token = paired.token;
     if (typeof c.token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(c.token)) throw new Error();
     connection = c;
@@ -343,13 +344,14 @@ function captureResult(data) {
 async function currentCaptureIdentity(c, expected = "") {
   const results = await chrome.scripting.executeScript({
     target: {tabId: c.tab, frameIds: [0]}, func: metadata,
-    args: [{path: "document/identity", post: false, params: {}, viewer: expected}],
+    args: [{path: "document/identity", post: false, params: {}, viewer: expected, localIdentity: true}],
   });
   const result = results[0];
   if (results.length !== 1 || !result?.documentId) return null;
   if (result.result?.error === "account") return {changed: true};
   if (result.result?.status !== 200) return null;
-  return {viewer: result.result.data.viewer, documentId: result.documentId};
+  return {viewer: result.result.data.viewer, documentId: result.documentId,
+    url: result.result.documentUrl};
 }
 
 function renderCapture(s) {
@@ -357,10 +359,10 @@ function renderCapture(s) {
   if (!s) return;
   const messages = {
     ready: s.automatic ? "Preparing background capture." : "Ready to capture " + s.kind + " " + s.value + ". Click Start capture.",
-    recording: (s.automatic ? "Automatic capture running. " : "Recording. Browse the target. ") + "Captured entries: " + s.observations,
+    recording: (s.automatic ? "Automatic capture running. " : "Recording. Browse the target. ") + "Indexed entries: " + s.uniqueCount,
     finishing: "Finishing capture...",
     stopping: "Stopping capture and retaining verified records...",
-    finished: "Captured " + s.observations + " entries. Select albums in Copperminer.",
+    finished: "Capture finished. See the indexed collection totals in Copperminer.",
     failed: "Capture stopped. " + (s.reason || "Reconnect and start again."),
   };
   $("captureStatus").textContent = messages[s.state];
@@ -439,12 +441,12 @@ async function workerNavigate(c, generation, url) {
     throw new Error(c.restricted || "worker");
 }
 
-async function releaseDebugger(c) {
+async function releaseDebugger(c, keepPage = false) {
   const previous = c.parked;
   if (!previous) return c.releasing;
   c.parked = null;
   clearTimeout(previous.expiry);
-  c.releasing = previous.detach();
+  c.releasing = previous.detach(keepPage);
   await c.releasing;
 }
 
@@ -513,7 +515,10 @@ async function captureCommand(c, request) {
     const s = c.capture;
     if (!s || s.viewer !== request.viewer || s.job !== job) return {error: "account"};
     const indexed = Number(request.params?.indexed || 0);
-    if (Number.isSafeInteger(indexed) && indexed >= s.uniqueCount) s.uniqueCount = indexed;
+    if (Number.isSafeInteger(indexed) && indexed > s.uniqueCount) {
+      s.uniqueCount = indexed;
+      renderCapture(s);
+    }
     if (s.state === "finished") {
       if (!s.snapshot) return {error: "tab"};
       const result = s.snapshot;
@@ -523,8 +528,9 @@ async function captureCommand(c, request) {
     if (s.state === "failed") await s.detach();
     const records = ["recording", "finishing"].includes(s.state) ? s.drain() : [];
     return captureResult({state: s.state === "stopping" ? "finishing" : s.state,
-      reason: s.reason, stats: {...s.stats},
-      viewer: s.viewer, user: s.user, records, count: s.observations,
+      reason: s.reason, stage: s.stage, detachReason: s.detachReason,
+      stats: {...s.stats, guardPending: s.stats.guardPending ?? c.guard?.activePending() ?? 0},
+      viewer: s.viewer, user: s.user, records, count: s.uniqueCount,
       category: s.route?.category || ""});
   } catch {
     return {error: "tab"};

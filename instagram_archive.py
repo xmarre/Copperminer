@@ -738,7 +738,13 @@ class Archive:
                             error = task.exception()
                             if isinstance(error, (Intervention, PacingCancelled)):
                                 raise error
-                        pending = post, submit(post)
+                        # Start lookahead before writing the previous item, but
+                        # do not discard a completed result if setup fails.
+                        try:
+                            pending = post, submit(post)
+                        except (Error, OSError):
+                            yield previous, task
+                            raise
                         yield previous, task
                     else:
                         pending = post, submit(post)
@@ -894,42 +900,62 @@ class Archive:
         captured_index = p.get("capture") and hasattr(p.get("captured"), "batches")
         count = 0
         failures = 0
-        for batch in self.batches(category, key):
-            with closing(self.prepared(batch, category, key, name, user)) as prepared:
-                for post, task in prepared:
-                    check(c.stop)
-                    pid = pk(post)
-                    if not captured_index:
-                        if pid in seen:
+        initial = self.saved, self.reused, self.skipped
+        last_report = None
+        last_report_time = time.monotonic()
+
+        def report():
+            nonlocal last_report, last_report_time
+            saved, reused, skipped = (n - previous for n, previous in
+                                      zip((self.saved, self.reused, self.skipped), initial))
+            current = count, saved, reused, skipped, failures
+            if current == last_report:
+                return
+            last_report, last_report_time = current, time.monotonic()
+            c.log(f"{category} · {count} entries · {saved} saved, {reused} reused, {skipped} filtered"
+                  + (f", {failures} incomplete" if failures else ""))
+
+        try:
+            for batch in self.batches(category, key):
+                with closing(self.prepared(batch, category, key, name, user)) as prepared:
+                    for post, task in prepared:
+                        check(c.stop)
+                        pid = pk(post)
+                        if not captured_index:
+                            if pid in seen:
+                                continue
+                            seen.add(pid)
+                        try:
+                            if isinstance(task, int):
+                                self.reused += task
+                                self.detail_hits += 1
+                            else:
+                                self.entry(post, category, key, name, user, sync, task)
+                        except Intervention:
+                            raise
+                        except Error as exc:
+                            count += 1
+                            failures += 1
+                            c.log(f"{category} entry {pid} incomplete. {exc}")
                             continue
-                        seen.add(pid)
-                    count += 1
-                    try:
-                        if isinstance(task, int):
-                            self.reused += task
-                            self.detail_hits += 1
-                        else:
-                            self.entry(post, category, key, name, user, sync, task)
-                    except Intervention:
-                        raise
-                    except Error as exc:
-                        failures += 1
-                        c.log(f"{category} entry {pid} incomplete. {exc}")
-                        continue
-                    if sync and not (post.get("pinned_for_users") or post.get("is_pinned")):
-                        if len(head) < 12:
-                            head.append(pid)
-                        window = (window + [pid])[-12:]
-                        if prior and window == prior and len(prior) == 12:
-                            c.log(
-                                "Reached the previous 12-post boundary. Older posts were not rescanned."
-                            )
-                            break
-            c.log(
-                f"{category} · {count} entries · {self.saved} saved, {self.reused} reused, {self.skipped} filtered"
-            )
-            if prior and window == prior and len(prior) == 12:
-                break
+                        count += 1
+                        if p.get("capture") and time.monotonic() - last_report_time >= 10:
+                            report()
+                        if sync and not (post.get("pinned_for_users") or post.get("is_pinned")):
+                            if len(head) < 12:
+                                head.append(pid)
+                            window = (window + [pid])[-12:]
+                            if prior and window == prior and len(prior) == 12:
+                                c.log(
+                                    "Reached the previous 12-post boundary. Older posts were not rescanned."
+                                )
+                                break
+                report()
+                if prior and window == prior and len(prior) == 12:
+                    break
+        except Intervention:
+            report()
+            raise
         if failures:
             raise Error(f"{failures} incomplete entries.")
         if not count:
