@@ -112,7 +112,10 @@ chrome.runtime.onConnect.addListener(port => {
         reply(false); return;
       }
       const tab = await chrome.tabs.get(id);
-      if (!owns() || tab.active || tab.incognito) { reply(false); return; }
+      if (!owns() || tab.active || tab.incognito ||
+          !Number.isFinite(msg.deadline) || Date.now() >= msg.deadline) {
+        reply(false); return;
+      }
       // Chrome does not expose a conditional/atomic inactive-tab navigation.
       // No await occurs between the last ownership check and dispatch.
       await chrome.tabs.update(tab.id, {url: url.href});

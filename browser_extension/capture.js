@@ -465,6 +465,7 @@ class WorkerRestrictionGuard {
     this.c.restricted = reason;
     void this.c.capture?.fail(reason);
     void releaseDebugger(this.c);
+    revokeWorker(this.c);
   }
 
   onEvent(method, p) {
@@ -634,11 +635,12 @@ class BrowserCapture {
       const previous = this.c.parked;
       const reused = previous?.attached && previous.target.tabId === this.target.tabId;
       if (reused) {
+        clearTimeout(previous.expiry);
         if (this.c.guard && !await this.c.guard.drain())
           throw new Error(this.c.restricted || "debugger");
-        if (this.closed || this.c.closed || this.state !== "ready" || !this.ownsWorker())
+        if (this.closed || this.c.closed || this.state !== "ready" || !this.ownsWorker() ||
+            this.c.parked !== previous || !previous.attached || !previous.port)
           throw new Error(this.c.restricted || "debugger");
-        clearTimeout(previous.expiry);
         this.c.parked = null;
         this.port = previous.port;
         previous.port = null;
@@ -979,6 +981,7 @@ class BrowserCapture {
           if (identity.route.category !== expected.category || identity.route.key !== expected.key)
             throw new Error("scope");
           if (this.kind === "Post") {
+            if (!this.active()) throw new Error(this.c.restricted || "worker");
             await chrome.scripting.executeScript({
               target: {tabId: this.target.tabId, documentIds: [identity.documentId]},
               func: () => {
@@ -987,6 +990,7 @@ class BrowserCapture {
               },
             });
           }
+          if (!this.active()) throw new Error(this.c.restricted || "worker");
           return identity;
         }
       }
@@ -1046,7 +1050,7 @@ class BrowserCapture {
     // Wait for pending media responses before moving to another collection.
     const start = performance.now();
     const deadline = start + 20000;
-    const running = () => !this.closed && !this.c.closed &&
+    const running = () => !this.closed && !this.c.closed && this.ownsWorker() &&
       ["recording", "finishing"].includes(this.state);
     let observedBusy = false;
     let quiet = start;

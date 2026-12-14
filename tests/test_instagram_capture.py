@@ -186,8 +186,15 @@ class CapturePlan(unittest.TestCase):
             self.assertEqual(run(), 0)
             self.assertEqual(fetch.call_count, 2)
             self.assertEqual(detail.call_count, 2)
-            with Image.open(target) as im:
-                im.load()
+            valid = []
+            for candidate in root.rglob("*.jpg"):
+                try:
+                    with Image.open(candidate) as im:
+                        im.load()
+                    valid.append(candidate)
+                except OSError:
+                    pass
+            self.assertEqual(len(valid), 1)
             self.assertEqual(run(), 1)
 
     def test_offer_fingerprint_keeps_unknown_url_changes_distinct(self):
@@ -415,6 +422,9 @@ class BrowserCaptureIntegration(unittest.TestCase):
         fresh_story = photo(511)
         fresh_story["image_versions2"]["candidates"][0]["url"] = CDN + "511-fresh.jpg"
         interrupt_user = {"pk": "59", "username": "interrupt"}
+        redirected_user = {"pk": "60", "username": "redirected"}
+        redirected_tag = photo(912, OTHER)
+        redirected_tag["usertags"] = {"in": [{"user": redirected_user}]}
         feed = {
             "initial": {"data": {"xdt_api__v1__feed__user_timeline_graphql_connection": {
                 "edges": [{"node": photo(111)}, {"node": carousel}, {"node": photo(999, OTHER)}],
@@ -429,19 +439,25 @@ class BrowserCaptureIntegration(unittest.TestCase):
             "highlight": {"data": {"xdt_api__v1__feed__reels_media__connection": {
                 "edges": [{"node": {"id": "highlight:72", "user": USER, "items": [highlight]}}]}}},
             "other": {"data": {"timeline": {"edges": [{"node": photo(711, OTHER)}]}}},
-            "detail111": {"data": {"xig_polaris_media": detailed}},
+            "detail111": {"data": {"xig_polaris_media": photo(111)}},
+            "detail111_late": {"data": {"xig_polaris_media": detailed}},
             "detail211": {"data": {"xig_polaris_media": photo(211)}},
             "detail333": {"data": {"xig_polaris_media": complete_carousel}},
             "story_fresh": {"data": {"reels": {"id": "57", "user": USER, "items": [fresh_story]}}},
             "interrupt": {"data": {"timeline": {"edges": [{"node": photo(811, interrupt_user)}]}}},
             "restricted": {"status": "fail", "message": "feedback_required"},
+            "redirected": {"data": {"timeline": {"edges": [{"node": photo(911, redirected_user)}],
+                "page_info": {"has_next_page": False}}}},
+            "redirected_tag": {"data": {"tagged": {"edges": [{"node": redirected_tag}],
+                "page_info": {"has_next_page": False}}}},
         }
         paths = {"/example/": "initial", "/example/reels/": "reels",
                  "/example/tagged/": "tagged", "/stories/example/": "story",
                  "/stories/highlights/72/": "highlight", "/unrelated/": "other",
                  "/p/B111/": "detail111", "/p/B211/": "detail211", "/p/B333/": "detail333",
                  "/stories/example/511/": "story_fresh", "/interrupt/": "interrupt",
-                 "/restricted/": "restricted"}
+                 "/restricted/": "restricted", "/redirected/": "redirected",
+                 "/redirected/tagged/": "redirected_tag"}
 
         with tempfile.TemporaryDirectory() as profile, sync_playwright() as pw:
             context = pw.chromium.launch_persistent_context(
@@ -463,8 +479,14 @@ class BrowserCaptureIntegration(unittest.TestCase):
                             # Longer than the old idle threshold and the old
                             # stable-bottom decision window.
                             time.sleep(10)
+                        if name == "redirected" and requests_seen.count(name) > 1:
+                            time.sleep(1)
                         r.fulfill(status=200, content_type="application/json",
                                   body=json.dumps(feed[name]))
+                        return
+                    if path == "/redirected/reels/":
+                        navigation.append(path)
+                        r.fulfill(status=302, headers={"Location": api.WEB + "redirected/"})
                         return
                     if path == "/stories/highlights/73/":
                         navigation.append(path)
@@ -484,6 +506,8 @@ class BrowserCaptureIntegration(unittest.TestCase):
                             "<script>const req=n=>fetch('/api/graphql',{method:'POST',body:n});"
                             "req(" + json.dumps(name) + ");"
                         )
+                        if name == "detail111":
+                            script += "setTimeout(()=>req('detail111_late'),700);"
                         if name == "interrupt":
                             content += '<div style="height:16000px"></div>'
                         if name == "initial":
@@ -550,6 +574,43 @@ class BrowserCaptureIntegration(unittest.TestCase):
                         return [drained, batches > 0, scope.stopReason, before === scope.observations];
                     } finally {clearInterval(drain);}
                 }"""), [5200, True, "", True])
+
+                self.assertEqual(helper.evaluate("""async () => {
+                    const scope = new BrowserCapture({automatic:true},
+                        {viewer:"9",params:{job:"b".repeat(32),kind:"Post",value:"B111"}},
+                        async () => null, () => {});
+                    scope.state = "recording";
+                    const original = performance.now;
+                    let clock = 0, completed = null;
+                    performance.now = () => clock;
+                    scope.activity = 0;
+                    scope.inflight.set("slow", {});
+                    scope.delay = async ms => {
+                        clock += ms;
+                        if (completed === null) {
+                            completed = clock;
+                            scope.inflight.clear();
+                            scope.touch();
+                        }
+                    };
+                    try {
+                        return [await scope.waitQuiet(1600), clock - completed];
+                    } finally { performance.now = original; }
+                }"""), [True, 1600])
+
+                self.assertEqual(helper.evaluate("""() => {
+                    const c = {capture:{state:"finished", fail: async reason => {
+                        c.failure = reason;
+                    }}};
+                    const guard = new WorkerRestrictionGuard(c, 123456);
+                    guard.frame = "main";
+                    try {
+                        guard.onEvent("Network.responseReceived", {frameId:"main",
+                            type:"Document", response:{status:429,
+                            url:"https://www.instagram.com/p/B111/"}});
+                        return [c.restricted, c.failure];
+                    } finally { guard.close(); }
+                }"""), ["rejected", "rejected"])
 
                 self.assertEqual(helper.evaluate("""async () => {
                     const scope = new BrowserCapture({automatic:true},
@@ -684,6 +745,16 @@ class BrowserCaptureIntegration(unittest.TestCase):
                         self.assertEqual(sum(bool(re.fullmatch(r"\d+:[A-Za-z0-9_-]{32}", s))
                                              for s in logs), 1)
                         self.assertEqual(worker.evaluate("leases.size"), 0)
+                        future = pool.submit(archive.discover, api.WEB + "redirected/",
+                                             logs.append, stop, bridge.CAPTURE_SOURCE)
+                        wait_for(future.done)
+                        redirected = future.result()["_instagram"]
+                        self.assertEqual([x["pk"] for x in redirected["captured"]["Posts:"]], ["911"])
+                        self.assertEqual([x["pk"] for x in redirected["captured"]["Tagged:"]], ["912"])
+                        self.assertIn("/redirected/reels/", navigation)
+                        self.assertIn("/redirected/tagged/", navigation)
+                        self.assertTrue(any("Reels: redirected" in s for s in logs))
+                        redirected["captured"].close()
                         # Stop a live scan after records arrived; the
                         # connection and already verified entries survive.
                         future = pool.submit(archive.discover, api.WEB + "interrupt/posts/",
@@ -736,6 +807,31 @@ class BrowserCaptureIntegration(unittest.TestCase):
                         first["captured"].close()
                         second["captured"].close()
                         interrupted["captured"].close()
+
+                        # Actual Chrome activation relinquishes the worker.
+                        # It remains open and cannot be navigated or removed
+                        # by the old connection after ownership is revoked.
+                        taken = helper.evaluate("""async () => {
+                            window.takeover = {automatic:true};
+                            await ensureWorker(takeover);
+                            const id = takeover.workerId;
+                            const generation = takeover.workerGeneration;
+                            await workerNavigate(takeover, generation, "https://www.instagram.com/");
+                            await chrome.tabs.update(id, {active:true});
+                            return {id,generation};
+                        }""")
+                        wait_for(lambda: helper.evaluate("takeover.workerId === null"), 10)
+                        self.assertTrue(helper.evaluate("""async ({id,generation}) => {
+                            try {
+                                await workerNavigate(takeover, generation, "https://www.instagram.com/example/");
+                                return false;
+                            } catch {}
+                            takeover.closed = true;
+                            await disposeCapture(takeover);
+                            const tab = await chrome.tabs.get(id);
+                            return tab.active && tab.url === "https://www.instagram.com/";
+                        }""", taken))
+                        helper.evaluate("id => chrome.tabs.remove(id)", taken["id"])
                     finally:
                         stop.set()
                         bridge.disconnect()

@@ -209,8 +209,14 @@ and validates the selected representation. Quick scan can reuse a previous
 successful detail check for the same viewer, identical collection metadata
 and unchanged indexed files. A new detail-only variant cannot be detected
 on a cache hit. Disable Quick scan and rediscover to check all details again.
-The archive stores fingerprints and file references for this check, without
-persisting signed links in the new table. Expired media URLs trigger
+The archive stores versioned fingerprints and file references for this check,
+without persisting signed links in the new table. Owner-avatar changes do not
+invalidate post proofs. Unknown changes to representation URLs remain cache
+misses because their effect on the returned bytes is not established.
+Verification facts are tied to the local file generation; changed or legacy
+files are inspected again before reuse. This detects ordinary file changes,
+not adversarial tampering that preserves filesystem generation attributes.
+Proof-miss reasons are included in diagnostics. Expired media URLs trigger
 a targeted refresh rather than a full profile rescan. If the site no longer
 delivers the media, or returns an access restriction, the entry or job is reported
 incomplete. Normal Stop retains already verified capture records when possible.

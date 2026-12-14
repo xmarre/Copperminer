@@ -705,7 +705,11 @@ def transfer(client, item, base, minimum, *, verified=None, previous=None):
         if measuring:
             client.verify_seconds += time.monotonic() - started
         check(client.stop)
+        generation = file_generation(path) if verified is not None else None
         os.replace(path, dest)
         if verified is not None:
-            verified["file_generation"] = file_generation(dest)
+            published = file_generation(dest)
+            if published[:4] != generation[:4]:
+                raise Error("Instagram archive file changed during publication.")
+            verified["file_generation"] = published
         return dest

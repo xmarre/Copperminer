@@ -406,6 +406,20 @@ async function ensureWorker(c) {
   });
 }
 
+function revokeWorker(c) {
+  const port = c.worker;
+  c.worker = null;
+  c.workerId = null;
+  c.workerGeneration = (c.workerGeneration || 0) + 1;
+  c.guard?.close();
+  c.guard = null;
+  if (c.workerRequests) {
+    for (const finish of c.workerRequests.values()) finish(false);
+    c.workerRequests.clear();
+  }
+  try { port?.disconnect(); } catch {}
+}
+
 async function workerNavigate(c, generation, url) {
   if (c.closed || c.restricted || !c.worker || c.workerGeneration !== generation)
     throw new Error(c.restricted || "worker");
@@ -418,7 +432,8 @@ async function workerNavigate(c, generation, url) {
     };
     const timeout = setTimeout(() => finish(false), 10000);
     c.workerRequests.set(requestId, finish);
-    try { c.worker.postMessage({type: "navigate", requestId, url}); } catch { finish(false); }
+    try { c.worker.postMessage({type: "navigate", requestId, url,
+      deadline: Date.now() + 10000}); } catch { finish(false); }
   });
   if (!ok || c.closed || c.restricted || c.workerGeneration !== generation)
     throw new Error(c.restricted || "worker");
@@ -436,16 +451,7 @@ async function releaseDebugger(c) {
 async function disposeCapture(c, reuse = false) {
   if (!reuse) await releaseDebugger(c);
   else await c.releasing;
-  if (c.closed && c.worker) {
-    c.guard?.close();
-    c.guard = null;
-    c.workerGeneration++;
-    for (const finish of c.workerRequests.values()) finish(false);
-    c.workerRequests.clear();
-    c.worker.disconnect();
-    c.worker = null;
-    c.workerId = null;
-  }
+  if (c.closed && c.worker) revokeWorker(c);
   if (c?.capture && c.capture !== c.parked) {
     await c.capture.dispose();
     c.capture = null;
