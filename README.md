@@ -184,10 +184,15 @@ available for the exact target page. The selected tab and connection page
 must remain open. With automatic navigation enabled, the extension creates
 one muted inactive tab in the connection window. Leave that worker tab in
 the background. Selecting it hands control to you and interrupts any active
-scan. The extension releases the page between jobs and closes its worker at
-disconnect. Chrome displays its debugging notice during capture. Background
-throttling or visibility-dependent loading can limit discovery. A profile
-redirect, missing metadata or a stalled page does not establish exhaustion.
+scan. Verified profile records can be retained when the original account
+document is still available. The extension releases the page between jobs
+and closes its worker at disconnect. Chrome displays its debugging notice
+during capture. It scrolls the actual collection container and can re-enter
+a stalled boundary when Instagram indicates more pages. Background
+throttling or visibility-dependent loading can still limit discovery. A
+profile redirect, missing metadata or a stalled page does not establish
+exhaustion. A tagged-grid permalink can corroborate matching metadata from a
+recognized tagged-feed response when explicit tag fields are absent.
 Capture stops on authentication rejection, rate limiting, target or account
 changes, or cancellation. Only matching media metadata is exported; cookies,
 headers and raw responses remain in Chrome.
@@ -204,7 +209,9 @@ own URLs.
 When downloading selected albums in automatic mode, Copperminer opens the detail
 page for new posts and incomplete carousels. One browser request can run
 ahead of the archive writer. Stories and highlights take priority. Consecutive
-post details share a debugger attachment. The writer merges offered variants
+post details can share a verified debugger lease parked on a blank document.
+The extension checks the lease and outstanding metadata before each handoff;
+cancelled debugging, account changes and access restrictions stop the job. The writer merges offered variants
 and validates the selected representation. Quick scan can reuse a previous
 successful detail check for the same viewer, identical collection metadata
 and unchanged indexed files. A new detail-only variant cannot be detected
@@ -220,9 +227,11 @@ Proof-miss reasons are included in diagnostics. Expired media URLs trigger
 a targeted refresh rather than a full profile rescan. If the site no longer
 delivers the media, or returns an access restriction, the entry or job is reported
 incomplete. Normal Stop retains already verified capture records when possible.
-Diagnostics report navigation and quiet time, response and attachment
-counts, metadata processing, detail requests, changed selections, archive
-hits, transfer and verification time. Timings overlap. A changed URL can
+Diagnostics report unique indexed entries by collection, pagination coverage,
+navigation and quiet time, response and attachment counts, lease recoveries,
+unmatched tagged metadata, detail requests, changed selections, archive hits,
+transfer and verification time. Failure diagnostics identify the capture stage.
+Timings overlap. A changed URL can
 change a selection without changing its bytes. These counts do not establish
 a quality difference or complete coverage. Live site compatibility and
 availability of original-quality representations are not guaranteed.

@@ -35,12 +35,15 @@ chrome.runtime.onConnect.addListener(port => {
     }
     if (msg?.type !== "attach" || lease || !Number.isInteger(msg.tabId)) return;
     try {
-      const tab = await chrome.tabs.get(msg.tabId);
-      if (closed || lease || leases.has(msg.tabId) || tab.incognito ||
-          (msg.automatic ? tab.active || !workers.has(msg.tabId) ||
+      const previous = leases.get(msg.tabId);
+      if (previous?.releasing && previous.owner === port.sender.documentId)
+        await previous.releasing;
+      const currentTab = await chrome.tabs.get(msg.tabId);
+      if (closed || lease || leases.has(msg.tabId) || currentTab.incognito ||
+          (msg.automatic ? currentTab.active || !workers.has(msg.tabId) ||
             workers.get(msg.tabId) !== port.sender.documentId :
-            new URL(tab.url).origin !== "https://www.instagram.com")) throw new Error();
-      const current = {tabId: msg.tabId};
+            new URL(currentTab.url).origin !== "https://www.instagram.com")) throw new Error();
+      const current = {tabId: msg.tabId, owner: port.sender.documentId};
       lease = current;
       leases.set(msg.tabId, current);
       current.attach = chrome.debugger.attach({tabId: msg.tabId}, "1.3");
