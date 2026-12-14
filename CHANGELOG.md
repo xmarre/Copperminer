@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Reload the unpacked Chrome extension after updating (protocol 8, extension 1.4.1).
+- Track unique indexed entries by collection and report completed archive work on interruption.
+- Improve scrolling of nested profile grids and retry entry into a stalled pagination boundary without selecting the background tab. Recognize additional account-bound pagination envelopes and corroborate otherwise untagged metadata against the rendered Tagged grid.
+- Park debugger leases on a blank document, validate them before reuse, serialize lease release and reacquisition, distinguish unsettled metadata and debugger failures, and retain verified profile rows when the user takes over or closes the worker tab. Keep monitoring late restrictions without blocking a new document on retired-loader requests.
+
 ## 0.4.17 — 2026-12-14
 
 - Remember the explicit Browser capture selection across application restarts without saving credentials or cookie paths. Pairing and automatic-navigation consent remain session-scoped.
