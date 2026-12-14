@@ -16,8 +16,9 @@ from request_pacing import PacingCancelled
 
 MAX_BODY = 24 * 1024 * 1024
 PAIR_TIMEOUT = 300
-REQUEST_TIMEOUT = 40
-PROTOCOL = 8
+REQUEST_TIMEOUT = 60
+CAPTURE_COMMAND_TIMEOUT = 90
+PROTOCOL = 9
 SOURCE = "existing chrome session"
 CAPTURE_SOURCE = "browser capture"
 ORIGIN = re.compile(r"chrome-extension://[a-p]{32}\Z")
@@ -31,6 +32,10 @@ GET_PATH = re.compile(
 
 class BridgeError(RuntimeError):
     pass
+
+
+class TransportLost(BridgeError):
+    """The local transport ended; no conclusion about Instagram access."""
 
 
 def check(stop):
@@ -56,6 +61,7 @@ class Bridge:
         self.pending = None
         self.result = None
         self.claimed = False
+        self.last_result_id = None
         self.polling = False
         self.last_seen = time.monotonic()
         self.closed = False
@@ -105,7 +111,10 @@ class Bridge:
                 try:
                     deadline = time.monotonic() + 12
                     while self.session and not self.closed:
-                        if self.pending is not None and not self.claimed:
+                        # The single serial relay may have lost the HTTP
+                        # response before receiving this command. Redeliver
+                        # its ID, never create a second browser operation.
+                        if self.pending is not None and self.result is None:
                             self.claimed = True
                             return 200, {"request": self.pending}
                         left = deadline - time.monotonic()
@@ -116,10 +125,16 @@ class Bridge:
                 finally:
                     self.polling = False
             if route == "/result":
+                # A lost result acknowledgement must not cause another
+                # Instagram operation. A duplicate ID can only acknowledge
+                # the already accepted result, never replace it.
+                if self.last_result_id is not None and body.get("id") == self.last_result_id:
+                    return 200, {}
                 if (not self.pending or not self.claimed or self.result is not None
                         or body.get("id") != self.pending["id"]):
                     return 409, {}
                 self.result = body
+                self.last_result_id = body["id"]
                 self.condition.notify_all()
                 return 200, {}
             return 404, {}
@@ -131,7 +146,7 @@ class Bridge:
             if self.pair_error:
                 raise BridgeError("Reload the unpacked Copperminer extension in chrome://extensions; the browser protocol has changed.")
             if not self.pair_token:
-                raise BridgeError("Browser connection ended. Discover again.")
+                raise TransportLost("Browser connection ended. Reconnect in Chrome.")
             log("In regular Chrome, open the Copperminer extension and enter this connection code:")
             log(f"{self.port}:{self.pair_token}")
             log("Keep the selected Instagram tab and the extension connection tab open.")
@@ -140,7 +155,7 @@ class Bridge:
                 if self.pair_error:
                     raise BridgeError("Reload the unpacked Copperminer extension in chrome://extensions; the browser protocol has changed.")
                 if self.closed or time.monotonic() >= self.pair_deadline:
-                    raise BridgeError("Browser connection expired. Start discovery again.")
+                    raise TransportLost("Browser connection expired. Reconnect in Chrome.")
                 self.condition.wait(0.2)
 
     def request(self, path, post, params, stop, viewer=""):
@@ -148,21 +163,32 @@ class Bridge:
             raise BridgeError("This operation is not supported by the browser connection.")
         with self.condition:
             check(stop)
-            if self.closed or not self.session or self.pending:
-                raise BridgeError("Browser connection lost. Discover again.")
+            if self.closed or not self.session:
+                raise TransportLost("Browser connection ended. Reconnect in Chrome.")
+            if self.pending:
+                raise BridgeError("Browser connection already has a pending operation.")
             self.pending = dict(id=secrets.token_hex(16), path=path, post=post,
                                 params={k: str(v) for k, v in params.items() if v is not None},
                                 viewer=viewer)
             self.result = None
             self.claimed = False
             self.condition.notify_all()
-            deadline = time.monotonic() + REQUEST_TIMEOUT
+            started = time.monotonic()
+            timeout = CAPTURE_COMMAND_TIMEOUT if path.startswith("capture/") else REQUEST_TIMEOUT
+            deadline = started + timeout
+            operation = re.sub(r"[0-9]+", "<id>", path)
             try:
                 while self.result is None:
                     if path not in ("capture/prepare", "capture/status", "capture/cancel", "capture/release"):
                         check(stop)
-                    if self.closed or not self.session or time.monotonic() >= deadline:
-                        raise BridgeError("Browser connection lost or timed out. Discover again.")
+                    now = time.monotonic()
+                    if self.closed or not self.session or now >= deadline:
+                        state = "command delivered, no result" if self.claimed else "command not delivered"
+                        reason = "ended" if self.closed or not self.session else "timed out"
+                        raise TransportLost(
+                            f"Browser transport {reason} during {operation} "
+                            f"({state}; {now - started:.1f}s). Reconnect in Chrome."
+                        )
                     self.condition.wait(0.2)
                 result = self.result
                 if result.get("error"):
@@ -177,6 +203,11 @@ class Bridge:
                         "size": "Instagram response exceeds the browser transport limit.",
                     }
                     code = result["error"]
+                    if code in ("controller-timeout", "transport"):
+                        raise TransportLost(
+                            f"Browser controller did not complete {operation}. "
+                            "Reconnect in Chrome."
+                        )
                     message = messages.get(code) if isinstance(code, str) else None
                     raise BridgeError((message or "Instagram browser request failed.") + " Reconnect in the browser.")
                 status = result.get("status")
@@ -198,6 +229,7 @@ class Bridge:
                 self.pending = None
                 self.result = None
                 self.claimed = False
+                self.condition.notify_all()
 
     def close(self):
         with self.condition:

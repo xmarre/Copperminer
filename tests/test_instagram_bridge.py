@@ -63,7 +63,49 @@ class Protocol(unittest.TestCase):
             body = dict(id=cmd["id"], status=429, retry_after="45", json=True, data=[])
             self.assertEqual(self.send("/result", body).status_code, 200)
             self.assertEqual(result.result(timeout=3), (429, "45", [], True))
-            self.assertEqual(self.send("/result", body).status_code, 409)
+            self.assertEqual(self.send("/result", body).status_code, 200)
+            # Even a modified duplicate cannot replace the accepted result.
+            self.assertEqual(self.send("/result", dict(body, status=200)).status_code, 200)
+            next_result = pool.submit(self.b.request, "document/identity", False, {}, None, "9")
+            next_cmd = self.send("/poll").json()["request"]
+            self.assertNotEqual(next_cmd["id"], cmd["id"])
+            self.assertEqual(self.send("/result", body).status_code, 200)
+            self.assertFalse(next_result.done())
+            self.assertEqual(self.send("/result", dict(id=next_cmd["id"], status=200, json=True,
+                                                       data={"viewer": "9"})).status_code, 200)
+            self.assertEqual(next_result.result(timeout=3), (200, "", {"viewer": "9"}, True))
+
+    def test_lost_poll_response_redelivers_same_command(self):
+        self.pair()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(self.b.request, "capture/prepare", False, {"job": "fixture"}, None, "9")
+            first = self.send("/poll").json()["request"]
+            # The relay never received the first HTTP response.
+            second = self.send("/poll").json()["request"]
+            self.assertEqual(first, second)
+            self.assertEqual(self.send("/result", dict(id=second["id"], status=200,
+                                                       json=True, data={"state": "ready"})).status_code, 200)
+            self.assertEqual(result.result(timeout=3), (200, "", {"state": "ready"}, True))
+
+    def test_transport_timeout_distinguishes_delivery_phase(self):
+        for delivered in (False, True):
+            with self.subTest(delivered=delivered):
+                if delivered:
+                    # Use a fresh paired session after the previous timeout.
+                    self.b.close()
+                    self.b = bridge.Bridge()
+                    self.addCleanup(self.b.close)
+                    self.base = f"http://127.0.0.1:{self.b.port}"
+                    self.token = self.b.pair_token
+                self.pair()
+                with patch.object(bridge, "CAPTURE_COMMAND_TIMEOUT", 1), ThreadPoolExecutor(max_workers=1) as pool:
+                    future = pool.submit(self.b.request, "capture/status", False, {}, None, "9")
+                    if delivered:
+                        self.assertIsNotNone(self.send("/poll").json()["request"])
+                    phase = "command delivered, no result" if delivered else "command not delivered"
+                    with self.assertRaisesRegex(bridge.TransportLost, "capture/status.*" + phase):
+                        future.result(timeout=3)
+                self.assertIsNone(self.b.session)
 
     def test_opaque_redirect_preserves_unknown_status(self):
         self.pair()
