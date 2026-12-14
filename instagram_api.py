@@ -314,6 +314,8 @@ def classify(response, data=None, media=False, browser=False):
 
 class Client:
     def __init__(self, source, log, stop, polite=False):
+        self.transfer_seconds = self.verify_seconds = 0.0
+        self.abort_capture = False
         self.bridge = None
         self.capture_mode = source == instagram_bridge.CAPTURE_SOURCE
         if self.capture_mode or source == instagram_bridge.SOURCE:
@@ -338,6 +340,11 @@ class Client:
         self.tokens = None
 
     def close(self):
+        if getattr(self, "_release_capture", False):
+            try:
+                self.bridge.request("capture/release", False, {}, None, self.viewer)
+            except instagram_bridge.BridgeError:
+                instagram_bridge.disconnect()
         for session in (self.web, self.files):
             session.cookies.clear()
             session.close()
@@ -569,6 +576,10 @@ class Client:
 
             result = command("capture/prepare", {"kind": kind, "value": value, "detail": detail})
             if result.get("state") != "ready":
+                if result.get("reason") == "rejected":
+                    raise Intervention("Instagram rejected a metadata request. Capture stopped.")
+                if result.get("reason") == "limit":
+                    raise Intervention("Browser capture reached its response limit.")
                 raise Intervention("Select the exact target in Chrome before starting capture.")
             automatic = result.get("automatic") is True
             if automatic:
@@ -587,6 +598,8 @@ class Client:
             last_report = 0.0
             while time.monotonic() < deadline:
                 check(self.stop)
+                if self.abort_capture:
+                    raise PacingCancelled("Archive writer stopped.")
                 result = command("capture/status", {"indexed": indexed})
                 new_state = result.get("state")
                 if new_state in ("recording", "finishing", "finished"):
@@ -594,7 +607,7 @@ class Client:
                     if (not isinstance(records, list) or len(records) > 5000 or
                             (records and result.get("viewer") != self.viewer)):
                         raise Error("Invalid browser capture batch.")
-                    inserted = index.add(records)
+                    inserted = index.add(records) if records else 0
                     indexed += inserted
                     category = result.get("category", "")
                     if automatic and (inserted or category != last_category or new_state != state):
@@ -603,12 +616,17 @@ class Client:
                 if new_state in ("finished", "failed"):
                     stats = result.get("stats")
                     fields = ("responses", "bodies", "roots", "bootstrap", "candidates", "normalized")
+                    if isinstance(stats, dict):
+                        fields += tuple(k for k in ("attachments", "navigations", "navigationMs",
+                                                    "settleMs", "parseMs") if k in stats)
                     if isinstance(stats, dict) and all(type(stats.get(key)) is int and
                             0 <= stats[key] <= 10**9 for key in fields):
                         self.log("Capture diagnostics: " + ", ".join(
                             f"{key}={stats[key]}" for key in fields))
                 if new_state == "finished":
                     retain_connection = True
+                    if automatic and kind == "Post":
+                        self._release_capture = True
                     result.pop("records", None)
                     result["index"] = index
                     handed_off = True
@@ -620,6 +638,7 @@ class Client:
                     # profile can be tried without pairing again.
                     retain_connection = automatic and reason in ("empty", "cancelled")
                     messages = {
+                        "worker": "Background tab closed or selected. Capture stopped.",
                         "scope": "The selected tab left the capture target.",
                         "account": "Chrome account identity changed or could not be verified.",
                         "limit": "Capture reached its response or memory limit.",
@@ -649,10 +668,11 @@ class Client:
                         self.log(f"Browser capture · {category} · {count} entries collected")
                         progress, last_report = (category, count), now
                 state = new_state
+                interval = 0.2 if automatic and kind == "Post" else 0.7
                 if self.stop is not None:
-                    self.stop.wait(0.7)
+                    self.stop.wait(interval)
                 else:
-                    time.sleep(0.7)
+                    time.sleep(interval)
             self.log("Browser capture stopped after a period without progress.")
             raise PacingCancelled("Browser capture stopped after a period without progress.")
         except PacingCancelled:
