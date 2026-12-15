@@ -340,7 +340,7 @@ $("form").addEventListener("submit", async event => {
   const c = {base: "http://127.0.0.1:" + Number(match[1]), token: match[2], tab,
     automatic: $("automatic").checked, visible: $("automatic").checked && $("visible").checked};
   try {
-    const paired = await local(c, "/pair", {protocol: 9});
+    const paired = await local(c, "/pair", {protocol: 10});
     c.token = paired.token;
     if (typeof c.token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(c.token)) throw new Error();
     connection = c;

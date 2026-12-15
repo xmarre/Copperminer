@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Keep the dedicated automatic capture renderer active using a debugger-session setting without selecting its tab or requiring a visible window. Release the debugger on worker takeover or disconnect. Report renderer emulation support and actual document visibility; a stalled scan remains partial.
+- Reload the unpacked Chrome extension after updating (protocol 10, extension 1.5.1).
+
 ## 0.4.19 — 2026-12-15
 
 - Reload the unpacked Chrome extension after updating (protocol 9, extension 1.5.0).

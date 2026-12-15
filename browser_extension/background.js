@@ -36,6 +36,7 @@ chrome.runtime.onConnect.addListener(port => {
     current.releasing = (async () => {
       try {
         await current.attach;
+        await current.setup;
         if (leases.get(current.tabId) === current)
           await chrome.debugger.detach({tabId: current.tabId});
       } catch {}
@@ -46,12 +47,13 @@ chrome.runtime.onConnect.addListener(port => {
     })();
     return current.releasing;
   }
-  const unregister = registerOwnerResource(port.sender.documentId, () => {
+  const revoke = () => {
     closed = true;
     unregister();
     void release();
     try { port.disconnect(); } catch {}
-  });
+  };
+  const unregister = registerOwnerResource(port.sender.documentId, revoke);
   port.onDisconnect.addListener(() => { closed = true; unregister(); void release(); });
   port.onMessage.addListener(async msg => {
     if (closed) return;
@@ -71,13 +73,31 @@ chrome.runtime.onConnect.addListener(port => {
           (msg.automatic ? worker?.owner !== port.sender.documentId ||
             !workerTabMatches(currentTab, worker) :
             new URL(currentTab.url).origin !== "https://www.instagram.com")) throw new Error();
-      const current = {tabId: msg.tabId, owner: port.sender.documentId};
+      const current = {tabId: msg.tabId, owner: port.sender.documentId, revoke,
+        focusEmulated: false};
       lease = current;
       leases.set(msg.tabId, current);
       current.attach = chrome.debugger.attach({tabId: msg.tabId}, "1.3");
       await current.attach;
       if (closed) { await release(); return; }
-      port.postMessage({type: "attached"});
+      if (msg.automatic) {
+        const tab = await chrome.tabs.get(msg.tabId);
+        if (closed || workers.get(msg.tabId) !== worker ||
+            !workerTabMatches(tab, worker)) throw new Error();
+        // Keep this dedicated renderer active without selecting its tab.
+        // This is a debugger-session setting, not a document shim or a
+        // browser-wide flag. Manual capture never changes page focus.
+        // Release waits for setup before detaching, even on takeover.
+        current.setup = chrome.debugger.sendCommand({tabId: msg.tabId},
+          "Emulation.setFocusEmulationEnabled", {enabled: true})
+          .then(() => { current.focusEmulated = true; }, () => {});
+        await current.setup;
+        const verified = await chrome.tabs.get(msg.tabId);
+        if (closed || workers.get(msg.tabId) !== worker ||
+            !workerTabMatches(verified, worker)) throw new Error();
+      }
+      if (closed) { await release(); return; }
+      port.postMessage({type: "attached", focusEmulated: current.focusEmulated});
     } catch {
       await release();
       if (!closed) try { port.postMessage({type: "failed"}); } catch {}
@@ -113,6 +133,10 @@ chrome.runtime.onConnect.addListener(port => {
     releasing = true;
     const tabId = id;
     workers.delete(tabId);
+    // Revoke the debugger in its owning service worker immediately,
+    // including an attachment or emulation command still in flight.
+    const lease = leases.get(tabId);
+    if (lease?.owner === port.sender.documentId) lease.revoke();
     // Keep observing activation until the last removal decision. Never
     // remove a tab after the user has selected it, even if it is now hidden.
     try {

@@ -650,6 +650,7 @@ class BrowserCapture {
     this.job = request.params.job;
     this.automatic = connection.automatic === true;
     this.visible = this.automatic && connection.workerVisible === true;
+    this.focusEmulated = false;
     this.workerWindowId = connection.workerWindowId;
     this.highlights = new Set();
     this.coverage = {};
@@ -798,6 +799,7 @@ class BrowserCapture {
         }
       }
       if (reused) {
+        this.focusEmulated = previous.focusEmulated;
         this.stage = "lease-transfer";
         this.c.parked = null;
         this.port = previous.port;
@@ -824,8 +826,10 @@ class BrowserCapture {
             if (msg.type !== "attached" && msg.type !== "failed") return;
             cancelTimeout();
             port.onMessage.removeListener(listener);
-            if (msg.type === "attached") resolve();
-            else reject(new Error("debugger"));
+            if (msg.type === "attached") {
+              this.focusEmulated = this.automatic && msg.focusEmulated === true;
+              resolve();
+            } else reject(new Error("debugger"));
           };
           port.onMessage.addListener(listener);
           this.portDisconnected = () => {
@@ -840,6 +844,7 @@ class BrowserCapture {
         await this.attachPromise;
       }
       this.attached = true;
+      this.stats.focusEmulation = this.focusEmulated ? 1 : 0;
       if (this.closed || this.c.closed || this.state !== "ready") { await this.detach(); return; }
       this.stage = "page-enable";
       if (!reused) await chrome.debugger.sendCommand(this.target, "Page.enable");
@@ -1230,9 +1235,7 @@ class BrowserCapture {
             if (!this.active()) throw new Error(this.c.restricted || "worker");
             await chrome.scripting.executeScript({
               target: {tabId: this.target.tabId, documentIds: [identity.documentId]},
-              args: [this.visible],
-              func: visible => {
-                if (!visible && !document.hidden) return;
+              func: () => {
                 for (const media of document.querySelectorAll("video,audio")) media.pause();
               },
             });
@@ -1255,12 +1258,11 @@ class BrowserCapture {
     }
     const results = await chrome.scripting.executeScript({
       target: {tabId: this.target.tabId, documentIds: [identity.documentId]},
-      args: [scroll, this.automatic && !this.visible, probe, identity.url],
+      args: [scroll, this.automatic && !this.visible && !this.focusEmulated, probe, identity.url],
       func: (move, protectFocus, reenter, expectedUrl) => {
-        // Tab selection is enforced by the owner and tabs.get above.
-        // A dispatched script must also stop if the document has gained
-        // interactive focus before mutation. Visibility alone is not
-        // equivalent to selection (e.g. headless renderers).
+        // Actual tab selection is enforced by the service-worker owner
+        // and tabs.get, independently of emulated renderer focus.
+        // Without emulation, also reject newly focused documents.
         if (protectFocus && document.hasFocus()) return {revoked: true};
         const expected = new URL(expectedUrl);
         if (location.origin !== expected.origin || location.pathname !== expected.pathname)
@@ -1346,6 +1348,10 @@ class BrowserCapture {
       },
     });
     if (!this.ownsWorker()) throw new Error("worker");
+    if (this.automatic) {
+      const tab = await chrome.tabs.get(this.target.tabId);
+      if (!this.workerTabValid(tab)) throw new Error("worker");
+    }
     if (results[0]?.result?.revoked) {
       // The renderer refused the mutation. Do not retry it on a focused
       // document or infer that the collection has reached its end.
