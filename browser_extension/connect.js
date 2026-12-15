@@ -340,7 +340,7 @@ $("form").addEventListener("submit", async event => {
   const c = {base: "http://127.0.0.1:" + Number(match[1]), token: match[2], tab,
     automatic: $("automatic").checked, visible: $("automatic").checked && $("visible").checked};
   try {
-    const paired = await local(c, "/pair", {protocol: 9});
+    const paired = await local(c, "/pair", {protocol: 10});
     c.token = paired.token;
     if (typeof c.token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(c.token)) throw new Error();
     connection = c;
@@ -429,9 +429,9 @@ async function ensureWorker(c) {
       }
       reject(new Error("worker"));
     });
-    port.onMessage.addListener(({id, windowId, visible, requestId, ok}) => {
+    port.onMessage.addListener(({id, windowId, visible, requestId, ok, result, reason}) => {
       if (requestId !== undefined) {
-        c.workerRequests.get(requestId)?.(ok === true);
+        c.workerRequests.get(requestId)?.({ok: ok === true, result, reason});
         return;
       }
       if (c.closed || c.worker !== port || !Number.isInteger(id) ||
@@ -470,11 +470,11 @@ function relinquishVisibleWorker(c) {
   try { c.worker.postMessage({type: "relinquish"}); } catch {}
 }
 
-async function workerNavigate(c, generation, url) {
+async function workerRequest(c, generation, type, params) {
   if (c.closed || c.restricted || !c.worker || c.workerGeneration !== generation)
     throw new Error(c.restricted || "worker");
   const requestId = c.workerSequence = (c.workerSequence || 0) + 1;
-  const ok = await new Promise(resolve => {
+  const reply = await new Promise(resolve => {
     const finish = value => {
       cancelTimeout();
       c.workerRequests.delete(requestId);
@@ -482,11 +482,25 @@ async function workerNavigate(c, generation, url) {
     };
     const cancelTimeout = captureSchedule(c, () => finish(false), 10000);
     c.workerRequests.set(requestId, finish);
-    try { c.worker.postMessage({type: "navigate", requestId, url,
+    try { c.worker.postMessage({...params, type, requestId,
       deadline: Date.now() + 10000}); } catch { finish(false); }
   });
-  if (!ok || c.closed || c.restricted || c.workerGeneration !== generation)
+  if (c.closed || c.restricted || c.workerGeneration !== generation)
     throw new Error(c.restricted || "worker");
+  if (!reply?.ok) throw new Error(reply?.reason === "scope" ? "scope" : "worker");
+  return reply.result;
+}
+
+function workerNavigate(c, generation, url) {
+  return workerRequest(c, generation, "navigate", {url});
+}
+
+async function workerPageOperation(c, generation, type, identity, options = {}) {
+  const result = await workerRequest(c, generation, type, {
+    url: identity.url, documentId: identity.documentId, ...options,
+  });
+  if (!Array.isArray(result)) throw new Error("scope");
+  return result;
 }
 
 async function releaseDebugger(c, keepPage = false) {

@@ -650,6 +650,7 @@ class BrowserCapture {
     this.job = request.params.job;
     this.automatic = connection.automatic === true;
     this.visible = this.automatic && connection.workerVisible === true;
+    this.focusEmulated = false;
     this.workerWindowId = connection.workerWindowId;
     this.highlights = new Set();
     this.coverage = {};
@@ -798,6 +799,7 @@ class BrowserCapture {
         }
       }
       if (reused) {
+        this.focusEmulated = previous.focusEmulated;
         this.stage = "lease-transfer";
         this.c.parked = null;
         this.port = previous.port;
@@ -824,8 +826,10 @@ class BrowserCapture {
             if (msg.type !== "attached" && msg.type !== "failed") return;
             cancelTimeout();
             port.onMessage.removeListener(listener);
-            if (msg.type === "attached") resolve();
-            else reject(new Error("debugger"));
+            if (msg.type === "attached") {
+              this.focusEmulated = this.automatic && msg.focusEmulated === true;
+              resolve();
+            } else reject(new Error("debugger"));
           };
           port.onMessage.addListener(listener);
           this.portDisconnected = () => {
@@ -840,6 +844,7 @@ class BrowserCapture {
         await this.attachPromise;
       }
       this.attached = true;
+      this.stats.focusEmulation = this.focusEmulated ? 1 : 0;
       if (this.closed || this.c.closed || this.state !== "ready") { await this.detach(); return; }
       this.stage = "page-enable";
       if (!reused) await chrome.debugger.sendCommand(this.target, "Page.enable");
@@ -1228,14 +1233,9 @@ class BrowserCapture {
             throw new Error("scope");
           if (this.kind === "Post") {
             if (!this.active()) throw new Error(this.c.restricted || "worker");
-            await chrome.scripting.executeScript({
-              target: {tabId: this.target.tabId, documentIds: [identity.documentId]},
-              args: [this.visible],
-              func: visible => {
-                if (!visible && !document.hidden) return;
-                for (const media of document.querySelectorAll("video,audio")) media.pause();
-              },
-            });
+            const results = await workerPageOperation(this.c, this.workerGeneration, "pause", identity);
+            if (results.length !== 1 || results[0].documentId !== identity.documentId ||
+                results[0].result !== true) throw new Error("scope");
           }
           if (!this.active()) throw new Error(this.c.restricted || "worker");
           this.awaitingNavigation = false;
@@ -1253,99 +1253,18 @@ class BrowserCapture {
       const tab = await chrome.tabs.get(this.target.tabId);
       if (!this.active() || !this.workerTabValid(tab)) throw new Error("worker");
     }
-    const results = await chrome.scripting.executeScript({
-      target: {tabId: this.target.tabId, documentIds: [identity.documentId]},
-      args: [scroll, this.automatic && !this.visible, probe, identity.url],
-      func: (move, protectFocus, reenter, expectedUrl) => {
-        // Tab selection is enforced by the owner and tabs.get above.
-        // A dispatched script must also stop if the document has gained
-        // interactive focus before mutation. Visibility alone is not
-        // equivalent to selection (e.g. headless renderers).
-        if (protectFocus && document.hasFocus()) return {revoked: true};
-        const expected = new URL(expectedUrl);
-        if (location.origin !== expected.origin || location.pathname !== expected.pathname)
-          return {scopeChanged: true};
-        const main = document.querySelector("main,[role=main]");
-        const documentRoot = document.scrollingElement;
-        if (!documentRoot || !main) return null;
-        const anchors = [...main.querySelectorAll("a[href]")];
-        const links = [], media = [], codes = [];
-        for (const anchor of anchors) {
-          try {
-            const url = new URL(anchor.href);
-            if (url.origin !== location.origin) continue;
-            if (url.pathname.startsWith("/stories/")) links.push(anchor.href);
-            const match = /^\/(?:[A-Za-z0-9._]+\/)?(?:p|reels?|tv)\/([A-Za-z0-9_-]{1,64})\/?$/.exec(url.pathname);
-            if (match && anchor.getClientRects().length) {
-              media.push(anchor);
-              codes.push(match[1]);
-            }
-          } catch {}
-        }
-        const evaluated = new Map();
-        const scrollable = el => {
-          if (!evaluated.has(el)) evaluated.set(el, el.clientHeight > 100 &&
-            el.scrollHeight > el.clientHeight + 4 &&
-            /^(?:auto|scroll|overlay)$/.test(getComputedStyle(el).overflowY));
-          return evaluated.get(el);
-        };
-        // Choose the scrollable container covering the most actual media
-        // tiles, not a trailing suggestion or unrelated smaller widget.
-        const memberships = new Map();
-        for (const anchor of media) {
-          for (let el = anchor.parentElement; el && el !== documentRoot; el = el.parentElement) {
-            if (scrollable(el)) memberships.set(el, (memberships.get(el) || 0) + 1);
-            if (el === main) break;
-          }
-        }
-        let grid = null;
-        for (const [el, count] of memberships)
-          if (!grid || count > memberships.get(grid) ||
-              (count === memberships.get(grid) && grid.contains(el))) grid = el;
-        const roots = [];
-        for (let el = grid; el && el !== documentRoot; el = el.parentElement)
-          if (scrollable(el)) roots.push(el);
-        if (!roots.length && documentRoot.scrollHeight <= documentRoot.clientHeight + 4) {
-          const candidates = [main, ...main.querySelectorAll("div")].filter(scrollable);
-          if (candidates.length) roots.push(candidates.reduce((a, b) =>
-            a.clientHeight * a.clientWidth >= b.clientHeight * b.clientWidth ? a : b));
-        }
-        roots.push(documentRoot);
-        const bottom = el => el.scrollTop + el.clientHeight >= el.scrollHeight - 4;
-        const maxScrollRange = Math.max(0, ...roots.map(el => el.scrollHeight - el.clientHeight));
-        let moved = false, scrollAttempts = 0;
-        if (move) for (const root of roots) {
-          if (reenter ? root.scrollTop <= 4 : bottom(root)) continue;
-          const before = root.scrollTop;
-          const edge = reenter ? 0 : Math.max(0, root.scrollHeight - root.clientHeight);
-          let step = reenter ? Math.max(64, Math.min(320, root.clientHeight / 3)) :
-            Math.max(100, root.clientHeight * 0.85);
-          // Smooth scrolling can defer a scrollTop write. Mandatory scroll
-          // snapping can make a small step a no-op. Use an immediate scroll
-          // and widen only unsuccessful steps, stopping at the first actual
-          // movement so ordinary scrollable grids keep their small steps.
-          for (let i = 0; i < 8; i++) {
-            const top = reenter ? Math.max(edge, before - step) : Math.min(edge, before + step);
-            if (Math.abs(top - before) <= 0.5) break;
-            scrollAttempts++;
-            root.scrollTo({top, behavior: "instant"});
-            if (Math.abs(root.scrollTop - before) > 0.5) {
-              moved = true;
-              break;
-            }
-            if (top === edge) break;
-            step *= 2;
-          }
-          if (moved) break;
-        }
-        return {links, codes, first: codes[0] || "", last: codes.at(-1) || "",
-          height: roots.map(el => el.scrollHeight).join(","),
-          top: roots.map(el => el.scrollTop).join(","),
-          bottom: roots.every(bottom), moved, scrollAttempts, maxScrollRange,
-          hidden: document.hidden, scrollable: maxScrollRange > 4};
-      },
-    });
+    const results = this.automatic ?
+      await workerPageOperation(this.c, this.workerGeneration, "inspect", identity, {scroll, probe}) :
+      await chrome.scripting.executeScript({
+        target: {tabId: this.target.tabId, documentIds: [identity.documentId]},
+        args: [scroll, false, probe, identity.url],
+        func: inspectCapturePage,
+      });
     if (!this.ownsWorker()) throw new Error("worker");
+    if (this.automatic) {
+      const tab = await chrome.tabs.get(this.target.tabId);
+      if (!this.workerTabValid(tab)) throw new Error("worker");
+    }
     if (results[0]?.result?.revoked) {
       // The renderer refused the mutation. Do not retry it on a focused
       // document or infer that the collection has reached its end.

@@ -177,20 +177,22 @@ archive index code processes the captured representations.
    exposed on the profile. Select the resulting albums and download.
 4. For additional profiles, enter their URLs in Copperminer and discover
    again. No manual capture buttons or new pairing are required while the
-   connection is active. If profile pagination stalls in an inactive tab,
-   reconnect with **Use a separate visible Chrome window** enabled. Keep
-   the dedicated window visible and do not browse in it. The site can still
-   withhold older pages or metadata.
+   connection is active. Automatic capture keeps its dedicated renderer
+   active through a debugger-session setting without selecting the tab.
+   The site can still withhold older pages or metadata.
 
 If automatic navigation is not enabled at pairing, manual capture remains
 available for the exact target page. The selected tab and connection page
 must remain open. With automatic navigation enabled, the extension creates
 one muted inactive tab in the connection window by default. Selecting that
-tab hands control to you. The optional visible mode creates a separate
+tab hands control to you. The optional separate-window mode creates a
 window with an active, muted worker tab. Adding another tab to that window,
 switching to another tab in it, or moving the worker relinquishes ownership.
-Keep the visible window unobscured. Neither mode navigates your existing
-browsing tabs. Verified profile records can be retained when the original
+Neither mode navigates your existing browsing tabs. The debugger's renderer
+setting is scoped to the capture lease and ends when Chrome detaches.
+Automatic scroll and media-pause operations are dispatched by the tab owner
+against the verified document. Chrome does not provide an atomic operation
+that combines a tab ownership check and a renderer mutation. Verified profile records can be retained when the original
 account document is still available. The extension releases the page between jobs
 and closes its worker at disconnect. Chrome displays its debugging notice
 during capture. It scrolls the actual collection container and can re-enter

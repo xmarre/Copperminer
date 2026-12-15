@@ -7,8 +7,8 @@
 <button id="refresh" type="button">Refresh tabs</button>
 <form id="form"><label for="code">Connection code from Copperminer</label>
 <input id="code" autocomplete="off" spellcheck="false" required>
-<label><input id="automatic" type="checkbox"> Allow Copperminer to navigate and scroll its own muted browser tab for requested downloads until I disconnect. Opening stories can mark them as viewed.</label>
-<label><input id="visible" type="checkbox" disabled> Use a separate visible Chrome window (recommended when profile pagination stalls). Keep this window visible and do not browse in it. Otherwise Copperminer uses an inactive background tab.</label>
+<label><input id="automatic" type="checkbox"> Allow Copperminer to navigate and scroll its own muted browser tab and keep its renderer active for requested downloads until I disconnect. Opening stories can mark them as viewed.</label>
+<label><input id="visible" type="checkbox" disabled> Use a separate capture window instead of an inactive tab (optional). Do not browse in that window.</label>
 <button id="connect" type="submit">Connect</button></form>
 <button id="disconnect" type="button" disabled>Disconnect</button>
 <section id="capture" hidden>
@@ -20,4 +20,4 @@
 </section>
 <p id="status" role="status">Open Instagram in your regular browser and start discovery in Copperminer.</p>
 <p>Keep this page and the selected Instagram tab open while downloading. Disconnect before switching accounts.</p>
-</main><script src="capture.js"></script><script src="connect.js"></script></body></html>
+</main><script src="capture_page.js"></script><script src="capture.js"></script><script src="connect.js"></script></body></html>

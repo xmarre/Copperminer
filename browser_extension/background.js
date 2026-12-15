@@ -1,4 +1,4 @@
-importScripts("relay.js");
+importScripts("relay.js", "capture_page.js");
 
 chrome.action.onClicked.addListener(() => {
   chrome.tabs.create({url: chrome.runtime.getURL("connect.html")});
@@ -36,6 +36,7 @@ chrome.runtime.onConnect.addListener(port => {
     current.releasing = (async () => {
       try {
         await current.attach;
+        await current.setup;
         if (leases.get(current.tabId) === current)
           await chrome.debugger.detach({tabId: current.tabId});
       } catch {}
@@ -46,20 +47,27 @@ chrome.runtime.onConnect.addListener(port => {
     })();
     return current.releasing;
   }
-  const unregister = registerOwnerResource(port.sender.documentId, () => {
+  const revoke = (workerLost = false) => {
     closed = true;
-    unregister();
     void release();
-    try { port.disconnect(); } catch {}
-  });
+    // Worker takeover revokes the renderer immediately, but the worker
+    // port reports ownership loss to the controller. Keep this port until
+    // that notification is handled; otherwise a debugger disconnect can
+    // race it and discard a valid partial profile.
+    if (!workerLost) {
+      unregister();
+      try { port.disconnect(); } catch {}
+    }
+  };
+  const unregister = registerOwnerResource(port.sender.documentId, revoke);
   port.onDisconnect.addListener(() => { closed = true; unregister(); void release(); });
   port.onMessage.addListener(async msg => {
-    if (closed) return;
     if (msg?.type === "detach") {
       await release();
-      if (!closed) try { port.postMessage({type: "detached"}); } catch {}
+      try { port.postMessage({type: "detached"}); } catch {}
       return;
     }
+    if (closed) return;
     if (msg?.type !== "attach" || lease || !Number.isInteger(msg.tabId)) return;
     try {
       const previous = leases.get(msg.tabId);
@@ -71,13 +79,31 @@ chrome.runtime.onConnect.addListener(port => {
           (msg.automatic ? worker?.owner !== port.sender.documentId ||
             !workerTabMatches(currentTab, worker) :
             new URL(currentTab.url).origin !== "https://www.instagram.com")) throw new Error();
-      const current = {tabId: msg.tabId, owner: port.sender.documentId};
+      const current = {tabId: msg.tabId, owner: port.sender.documentId, revoke,
+        focusEmulated: false};
       lease = current;
       leases.set(msg.tabId, current);
       current.attach = chrome.debugger.attach({tabId: msg.tabId}, "1.3");
       await current.attach;
       if (closed) { await release(); return; }
-      port.postMessage({type: "attached"});
+      if (msg.automatic) {
+        const tab = await chrome.tabs.get(msg.tabId);
+        if (closed || workers.get(msg.tabId) !== worker ||
+            !workerTabMatches(tab, worker)) throw new Error();
+        // Keep this dedicated renderer active without selecting its tab.
+        // This is a debugger-session setting, not a document shim or a
+        // browser-wide flag. Manual capture never changes page focus.
+        // Release waits for setup before detaching, even on takeover.
+        current.setup = chrome.debugger.sendCommand({tabId: msg.tabId},
+          "Emulation.setFocusEmulationEnabled", {enabled: true})
+          .then(() => { current.focusEmulated = true; }, () => {});
+        await current.setup;
+        const verified = await chrome.tabs.get(msg.tabId);
+        if (closed || workers.get(msg.tabId) !== worker ||
+            !workerTabMatches(verified, worker)) throw new Error();
+      }
+      if (closed) { await release(); return; }
+      port.postMessage({type: "attached", focusEmulated: current.focusEmulated});
     } catch {
       await release();
       if (!closed) try { port.postMessage({type: "failed"}); } catch {}
@@ -113,6 +139,10 @@ chrome.runtime.onConnect.addListener(port => {
     releasing = true;
     const tabId = id;
     workers.delete(tabId);
+    // Revoke the debugger in its owning service worker immediately,
+    // including an attachment or emulation command still in flight.
+    const lease = leases.get(tabId);
+    if (lease?.owner === port.sender.documentId) lease.revoke(true);
     // Keep observing activation until the last removal decision. Never
     // remove a tab after the user has selected it, even if it is now hidden.
     try {
@@ -165,12 +195,16 @@ chrome.runtime.onConnect.addListener(port => {
   port.onDisconnect.addListener(() => { unregister(); void release(true); });
   port.onMessage.addListener(async msg => {
     if (msg?.type === "relinquish" && visible) { relinquish(); return; }
-    if (msg?.type !== "navigate" || typeof msg.requestId !== "number") return;
-    const reply = ok => { try { port.postMessage({requestId: msg.requestId, ok}); } catch {} };
+    if (!["navigate", "inspect", "pause"].includes(msg?.type) ||
+        !Number.isSafeInteger(msg.requestId)) return;
+    const reply = (ok, result, reason) => {
+      try { port.postMessage({requestId: msg.requestId, ok, result, reason}); } catch {}
+    };
     try {
       if (!owns()) { reply(false); return; }
       const url = new URL(msg.url);
-      if (url.href !== "about:blank" &&
+      const navigation = msg.type === "navigate";
+      if (!(navigation && url.href === "about:blank") &&
           (url.origin !== "https://www.instagram.com" || url.username || url.password)) {
         reply(false); return;
       }
@@ -179,10 +213,31 @@ chrome.runtime.onConnect.addListener(port => {
           !Number.isFinite(msg.deadline) || Date.now() >= msg.deadline) {
         reply(false); return;
       }
-      // Chrome does not expose a conditional/atomic tab navigation.
-      // No await occurs between the last ownership check and dispatch.
-      await chrome.tabs.update(tab.id, {url: url.href});
-      reply(owns());
+      // Chrome has no conditional/atomic tab mutation API. Dispatch from
+      // the owner without an await after the last ownership check.
+      if (navigation) {
+        await chrome.tabs.update(tab.id, {url: url.href});
+        reply(owns());
+        return;
+      }
+      const lease = leases.get(id);
+      if (!lease || lease.owner !== port.sender.documentId || lease.releasing) {
+        reply(false); return;
+      }
+      if (typeof msg.documentId !== "string" || !msg.documentId) {
+        reply(false, undefined, "scope"); return;
+      }
+      const target = {tabId: id, documentIds: [msg.documentId]};
+      let results;
+      try {
+        results = await chrome.scripting.executeScript(msg.type === "inspect" ? {
+          target, func: inspectCapturePage,
+          args: [msg.scroll === true, !visible && !lease.focusEmulated, msg.probe === true, url.href],
+        } : {target, func: pauseCaptureMedia, args: [url.href]});
+      } catch {
+        reply(false, undefined, owns() ? "scope" : "worker"); return;
+      }
+      reply(owns() && leases.get(id) === lease && !lease.releasing, results);
     } catch { reply(false); }
   });
   void (async () => {
