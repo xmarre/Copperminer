@@ -120,8 +120,9 @@ def discover_capture(c, url, kind, value, detail):
                     c.log(f"Browser scan {handle.rstrip(':')}: {status}. "
                           f"{counts.get(handle, 0)} indexed entries." + suffix)
         if hidden_stall:
-            c.log("The collection stopped in a hidden document. For a new scan, reconnect with "
-                  "the separate visible Chrome window option and keep that window visible.")
+            c.log("The collection stopped while Chrome reported its renderer hidden. "
+                  "Background pagination is incomplete; the diagnostics distinguish renderer visibility "
+                  "from actual scroll progress.")
         if snapshot.get("stopReason") in ("memory-limit", "time-limit", "scope", "navigation", "unavailable", "cancelled", "worker"):
             c.log("Browser scan stopped before all collections were acquired. Retaining verified entries.")
         c.log(f"Captured {sum(counts.values())} entries in {len(counts)} albums. "
