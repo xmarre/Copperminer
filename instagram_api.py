@@ -48,6 +48,10 @@ class Intervention(Error):
     pass
 
 
+class CaptureTransportLost(Intervention):
+    """Explicit reconnection can resume an existing verified capture plan."""
+
+
 class Unavailable(Error):
     pass
 
@@ -321,6 +325,8 @@ class Client:
         if self.capture_mode or source == instagram_bridge.SOURCE:
             try:
                 self.bridge = instagram_bridge.connect(log, stop)
+            except instagram_bridge.TransportLost as exc:
+                raise (CaptureTransportLost if self.capture_mode else Intervention)(str(exc)) from None
             except instagram_bridge.BridgeError as exc:
                 raise Intervention(str(exc)) from None
             values = {}
@@ -356,6 +362,10 @@ class Client:
                 status, _, data, is_json = self.bridge.request(
                     "document/identity", False, {}, self.stop, ""
                 )
+            except instagram_bridge.TransportLost as exc:
+                raise (CaptureTransportLost if self.capture_mode else Intervention)(
+                    f"Instagram browser identity: {exc}"
+                ) from None
             except instagram_bridge.BridgeError as exc:
                 raise Intervention(f"Instagram browser identity: {exc}") from None
             if (status != 200 or not is_json or not isinstance(data, dict)
@@ -367,6 +377,8 @@ class Client:
                     "Reload the unpacked Copperminer extension and select an already signed-in Instagram tab."
                 )
             self.viewer = data["viewer"]
+            self.automatic_capture = data.get("automatic") is True
+            self.capture_visible = data.get("visible") is True
             self.scope = hashlib.sha256(self.viewer.encode()).hexdigest()[:20]
             self.log("Instagram document account identified through regular Chrome. "
                      "Instagram still decides access for each metadata request.")
@@ -574,6 +586,8 @@ class Client:
                     status, _, data, is_json = self.bridge.request(
                         path, False, dict(params, job=job_id), self.stop, self.viewer
                     )
+                except instagram_bridge.TransportLost as exc:
+                    raise CaptureTransportLost(str(exc)) from None
                 except instagram_bridge.BridgeError as exc:
                     raise Intervention(str(exc)) from None
                 if status != 200 or not is_json or not isinstance(data, dict):
@@ -590,7 +604,9 @@ class Client:
             automatic = result.get("automatic") is True
             if automatic:
                 if kind != "Post":
-                    self.log("Automatic browser capture started. Keep the connected Chrome tab open.")
+                    self.log("Automatic browser capture started in a separate visible window. Keep it visible."
+                             if result.get("visible") is True else
+                             "Automatic browser capture started in an inactive tab. Keep the connected Chrome tab open.")
             else:
                 self.log("Manual capture: click Start capture, browse the target, then Finish capture. "
                          "Enable automatic navigation when connecting to avoid these steps.")
