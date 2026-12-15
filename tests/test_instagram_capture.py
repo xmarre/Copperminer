@@ -494,7 +494,7 @@ class BrowserCaptureIntegration(unittest.TestCase):
                 context.close()
 
 
-    def test_visible_worker_paginates_and_relay_retries_local_delivery(self):
+    def test_background_worker_paginates_and_relay_retries_local_delivery(self):
         from playwright.sync_api import sync_playwright
 
         bridge.disconnect()
@@ -602,7 +602,7 @@ class BrowserCaptureIntegration(unittest.TestCase):
                         if predicate():
                             return
                         helper.wait_for_timeout(50)
-                    self.fail("Visible capture did not complete: " + repr(logs[-8:]))
+                    self.fail("Background capture did not complete: " + repr(logs[-8:]))
 
                 with ThreadPoolExecutor(max_workers=1) as pool, patch.object(
                     bridge.Handler, "send_json", drop_once
@@ -614,9 +614,12 @@ class BrowserCaptureIntegration(unittest.TestCase):
                         code = next(s for s in logs if re.fullmatch(r"\d+:[A-Za-z0-9_-]{32}", s))
                         helper.locator("#code").fill(code)
                         helper.locator("#automatic").check()
-                        helper.locator("#visible").check()
+                        helper.evaluate("""() => {
+                            window.activations = [];
+                            chrome.tabs.onActivated.addListener(({tabId}) => activations.push(tabId));
+                        }""")
                         helper.locator("#connect").click()
-                        wait_for(lambda: helper.evaluate("connection?.workerVisible === true") or future.done())
+                        wait_for(lambda: helper.evaluate("connection?.capture?.focusEmulated === true") or future.done())
                         if future.done():
                             future.result()
                         state = helper.evaluate("""async () => {
@@ -625,12 +628,11 @@ class BrowserCaptureIntegration(unittest.TestCase):
                             return {active:tab.active, muted:tab.mutedInfo.muted,
                                     separate:tab.windowId !== original.windowId};
                         }""")
-                        self.assertEqual(state, {"active": True, "muted": True, "separate": True})
+                        self.assertEqual(state, {"active": False, "muted": True, "separate": False})
                         wait_for(lambda: any(p.url == ROOT for p in context.pages) or future.done())
                         if future.done():
                             future.result()
                         scan = next(p for p in context.pages if p.url == ROOT)
-                        scan.bring_to_front()
                         scan.wait_for_function("!document.hidden", timeout=10000)
                         wait_for(future.done)
                         plan = future.result()["_instagram"]
@@ -649,19 +651,33 @@ class BrowserCaptureIntegration(unittest.TestCase):
                             self.assertEqual(dropped, {"/poll", "/result"})
                             self.assertEqual(tab.url, api.WEB)
                             self.assertEqual(worker.evaluate("leases.size"), 0)
-                            # Adding a tab to the dedicated window relinquishes
-                            # the worker without deleting user-owned tabs.
+                            self.assertTrue(any("focusEmulation=1" in s for s in logs))
                             owned = helper.evaluate("connection.workerId")
+                            self.assertNotIn(owned, helper.evaluate("activations"))
+                            # The extension lacks broad tabs permission, so
+                            # chrome.tabs.get cannot expose about:blank's URL.
+                            # Read the committed URL through the test browser.
+                            wait_for(lambda: scan.url == "about:blank" and helper.evaluate("""async id => {
+                                const tab = await chrome.tabs.get(id);
+                                return !tab.active && tab.status === "complete";
+                            }""", owned), 10)
+                            # Optional separate-window ownership is still supported.
+                            helper.evaluate("""async () => {
+                                window.separateWorker = {automatic:true, visible:true};
+                                await ensureWorker(separateWorker);
+                            }""")
+                            separate = helper.evaluate("separateWorker.workerId")
                             added = helper.evaluate("""async () => {
-                                const tab = await chrome.tabs.create({windowId:connection.workerWindowId,
+                                const tab = await chrome.tabs.create({windowId:separateWorker.workerWindowId,
                                     url:"about:blank", active:true});
                                 return tab.id;
                             }""")
-                            wait_for(lambda: helper.evaluate("connection.workerId === null"))
+                            wait_for(lambda: helper.evaluate("separateWorker.workerId === null"))
                             self.assertTrue(helper.evaluate("""async ([a,b]) => {
                                 const old = await chrome.tabs.get(a), added = await chrome.tabs.get(b);
                                 return old.windowId === added.windowId && added.active;
-                            }""", [owned, added]))
+                            }""", [separate, added]))
+                            helper.evaluate("ids => chrome.tabs.remove(ids)", [separate, added])
                         finally:
                             plan["captured"].close()
                     finally:
@@ -986,16 +1002,11 @@ class BrowserCaptureIntegration(unittest.TestCase):
                         }""")
                         helper.locator("#connect").click()
                         wait_for(lambda: "initial" in requests_seen)
-                        # Playwright emulates focus for every main-frame page.
-                        # Disable this override on the extension's worker,
-                        # so its focus reflects actual tab activation.
+                        # The extension owns the renderer emulation. Actual
+                        # Chrome tab activation, not document.hasFocus(),
+                        # determines ownership.
                         wait_for(lambda: any(page.url == ROOT for page in context.pages), 5)
                         capture_page = next(page for page in context.pages if page.url == ROOT)
-                        focus_session = context.new_cdp_session(capture_page)
-                        def clear_emulated_focus(_page=None):
-                            focus_session.send("Emulation.setFocusEmulationEnabled", {"enabled": False})
-                        capture_page.on("load", clear_emulated_focus)
-                        clear_emulated_focus()
                         self.assertEqual(helper.evaluate("activations"), [])
                         # Browse an unrelated tab with normal background timer policy.
                         foreground = context.new_page()
@@ -1006,7 +1017,10 @@ class BrowserCaptureIntegration(unittest.TestCase):
                             "document.activeElement === document.querySelector('input') && !document.hidden"
                         )
                         foreground.keyboard.type("keep this text")
-                        capture_page.wait_for_function("!document.hasFocus()", timeout=5000)
+                        self.assertTrue(helper.evaluate("""async () => {
+                            const tab = await chrome.tabs.get(connection.workerId);
+                            return !tab.active && connection.capture.focusEmulated;
+                        }"""))
                         wait_for(lambda: helper.evaluate("activations.length") == 1, 5)
                         helper.evaluate("activations.length = 0")
                         # From here, no browser clicks, scrolls or navigation
@@ -1187,6 +1201,7 @@ class BrowserCaptureIntegration(unittest.TestCase):
                             return tab.active && tab.url === "https://www.instagram.com/interrupt/";
                         }""", owned))
                         revoked["captured"].close()
+                        wait_for(lambda: worker.evaluate("leases.size") == 0, 5)
                         foreground.bring_to_front()
                         wait_for(lambda: helper.evaluate("activations.length") >= 2, 5)
                         helper.evaluate("id => chrome.tabs.remove(id)", owned)

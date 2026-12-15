@@ -604,7 +604,7 @@ class Client:
             automatic = result.get("automatic") is True
             if automatic:
                 if kind != "Post":
-                    self.log("Automatic browser capture started in a separate visible window. Keep it visible."
+                    self.log("Automatic browser capture started in a separate capture window."
                              if result.get("visible") is True else
                              "Automatic browser capture started in an inactive tab. Keep the connected Chrome tab open.")
             else:
@@ -643,7 +643,7 @@ class Client:
                         fields += tuple(k for k in ("attachments", "navigations", "navigationMs",
                                                     "settleMs", "parseMs", "leaseRecoveries",
                                                     "scrollProbes", "taggedUnmatched", "guardPending",
-                                                    "parkingMs") if k in stats)
+                                                    "parkingMs", "focusEmulation") if k in stats)
                     if isinstance(stats, dict) and all(type(stats.get(key)) is int and
                             0 <= stats[key] <= 10**9 for key in fields):
                         self.log("Capture diagnostics: " + ", ".join(
