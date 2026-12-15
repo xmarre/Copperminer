@@ -100,13 +100,28 @@ def discover_capture(c, url, kind, value, detail):
             plan["albums"][album] = (category, key, labels[handle])
             tree["albums"].append(dict(name=labels[handle] + " (" + str(count) + " captured)", url=album))
         coverage = snapshot.get("coverage", {})
+        metrics = snapshot.get("scanMetrics", {})
+        hidden_stall = False
         if isinstance(coverage, dict):
             for handle, status in coverage.items():
                 if isinstance(handle, str) and re.fullmatch(r"(?:Posts|Reels|Tagged|Stories|Highlights):[0-9]*", handle) and status in (
                         "scope", "navigation", "cancelled", "redirected", "navigation-timeout", "no-response", "no-matching-metadata",
                         "visible-end", "pagination-end", "pagination-stalled", "page-observed", "no-main", "network-busy", "scroll-stalled", "memory-limit", "time-limit", "unavailable", "access-limited", "unmatched-metadata", "worker"):
+                    row = metrics.get(handle) if isinstance(metrics, dict) else None
+                    fields = ("visibleSamples", "hiddenSamples", "maxRenderedTiles",
+                              "scrollMoves", "scrollAttempts", "maxScrollRange", "paginationSignals")
+                    suffix = ""
+                    if isinstance(row, dict) and all(type(row.get(k)) is int and
+                            0 <= row[k] <= 10**9 for k in fields):
+                        suffix = " " + ", ".join(f"{k}={row[k]}" for k in fields) + "."
+                        if (row["hiddenSamples"] and not row["visibleSamples"] and
+                                status in ("pagination-stalled", "visible-end", "scroll-stalled")):
+                            hidden_stall = True
                     c.log(f"Browser scan {handle.rstrip(':')}: {status}. "
-                          f"{counts.get(handle, 0)} indexed entries.")
+                          f"{counts.get(handle, 0)} indexed entries." + suffix)
+        if hidden_stall:
+            c.log("The collection stopped in a hidden document. For a new scan, reconnect with "
+                  "the separate visible Chrome window option and keep that window visible.")
         if snapshot.get("stopReason") in ("memory-limit", "time-limit", "scope", "navigation", "unavailable", "cancelled", "worker"):
             c.log("Browser scan stopped before all collections were acquired. Retaining verified entries.")
         c.log(f"Captured {sum(counts.values())} entries in {len(counts)} albums. "
@@ -136,7 +151,9 @@ def refresh_captured(c, plan, category, key, post):
         args = ("Profile", author["username"], "avatar")
     else:
         raise Unavailable("Captured media has no supported refresh route.")
-    c.log("Acquiring media details in the background tab.")
+    c.log("Acquiring media details in the visible capture window." if
+          getattr(c, "capture_visible", False) is True else
+          "Acquiring media details in the background tab.")
     result = c.capture(*args)
     index = result.get("index")
     try:

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Reload the unpacked Chrome extension after updating (protocol 9, extension 1.5.0).
+- Add an optional separate visible capture window for profile grids that do not paginate in inactive tabs. Keep existing browsing tabs untouched and relinquish ownership if the dedicated window is repurposed.
+- Run loopback transport and capture timers in the extension service worker. Retry lost local acknowledgements without repeating Instagram operations; distinguish transport timeouts from account and access failures.
+- Resume an existing captured download after a local connection interruption by explicitly reconnecting with the same account and automatic navigation consent.
+- Report document visibility, rendered tiles, actual scroll movement, attempted writes, scroll range and recognized pagination signals by collection. Probe nonempty scrollable grids with unknown pagination once before reporting a visible end. Use immediate scroll steps and widen a step only if a scroll container does not move, including mandatory scroll snapping.
+
 ## 0.4.18 — 2026-12-14
 
 - Reload the unpacked Chrome extension after updating (protocol 8, extension 1.4.1).

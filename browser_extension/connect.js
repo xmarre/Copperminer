@@ -235,7 +235,7 @@ async function execute(c, request) {
       if (c.viewer && current.viewer !== c.viewer) return {error: "account"};
       c.viewer = current.viewer;
       c.documentId = current.documentId;
-      return captureResult({source: "document", viewer: c.viewer});
+      return captureResult({source: "document", viewer: c.viewer, automatic: true, visible: c.visible === true});
     } catch { return {error: "tab"}; }
   }
   if (["capture/prepare", "capture/status", "capture/cancel", "capture/release"].includes(request.path)) {
@@ -248,48 +248,76 @@ async function execute(c, request) {
     if (results.length !== 1 || !results[0].documentId) return {error: "tab"};
     if (c.documentId && c.documentId !== results[0].documentId) return {error: "tab"};
     c.documentId = results[0].documentId;
-    return results[0].result || {error: "tab"};
+    const result = results[0].result || {error: "tab"};
+    if (request.path === "document/identity" && result.status === 200 && result.data) {
+      result.data.automatic = false;
+      result.data.visible = false;
+    }
+    return result;
   } catch {
     return {error: "tab"};
   }
 }
 
-async function pump(c) {
-  while (connection === c && !c.closed) {
-    try {
-      c.worker?.postMessage({});
-      const {request} = await local(c, "/poll", {});
-      if (request) {
-        const result = await execute(c, request);
-        if (connection !== c) return;
-        await local(c, "/result", {id: request.id, ...result});
-        const operation = request.path.replace(/[0-9]+/g, "<id>");
-        const outcome = result.redirect ? "redirect (status hidden)" :
-          result.error ? "request failed" :
-          request.path === "document/identity" ? "account identified locally" :
-          request.path === "document/profile" ? (result.data?.user ? "profile identified locally" : "no matching profile metadata") :
-          request.path.startsWith("capture/") ? "capture " + (result.data?.state || "unavailable") :
-          "HTTP " + result.status + (result.json ? " (JSON)" : " (non-JSON)");
-        status("Connected. Last Instagram request: " + operation + " — " + outcome);
-        if (result.error) throw new Error("Instagram request failed");
-      }
-    } catch {
-      if (connection === c) {
-        c.closed = true;
-        connection = null;
-        await disposeCapture(c);
-        status("Connection ended. Start discovery again in Copperminer and enter the new code.");
-        controls();
-      }
+function startRelay(c) {
+  const port = chrome.runtime.connect({name: "copperminer-relay"});
+  c.relay = port;
+  c.timers = new Map();
+  c.timerSequence = 0;
+  let executing = false;
+  port.onDisconnect.addListener(async () => {
+    if (c.relay === port) c.relay = null;
+    const current = connection === c;
+    c.closed = true;
+    if (current) connection = null;
+    // Unblock capture waits and release controller resources. The service
+    // worker has already revoked the worker and debugger ownership.
+    for (const callback of [...c.timers.values()]) callback();
+    c.timers.clear();
+    if (current) {
+      disconnecting = true;
+      controls();
+      await disposeCapture(c);
+      disconnecting = false;
+      status("Connection ended. Reconnect in Copperminer. Completed downloads remain in the archive.");
+      controls();
+    }
+  });
+  port.onMessage.addListener(async message => {
+    if (connection !== c || c.closed) return;
+    if (message.type === "timer") {
+      c.timers.get(message.id)?.();
       return;
     }
-    // The local poll waits for a command instead of relying on background-tab timers.
-  }
+    if (message.type === "heartbeat") return;
+    if (message.type !== "request" || executing) return;
+    executing = true;
+    const request = message.request;
+    try {
+      let result;
+      try { result = await execute(c, request); }
+      catch { result = {error: "controller"}; }
+      if (connection !== c || c.closed) return;
+      port.postMessage({type: "result", id: request.id, result});
+      const operation = request.path.replace(/[0-9]+/g, "<id>");
+      const outcome = result.redirect ? "redirect (status hidden)" :
+        result.error ? "request failed" :
+        request.path === "document/identity" ? "account identified locally" :
+        request.path === "document/profile" ? (result.data?.user ? "profile identified locally" : "no matching profile metadata") :
+        request.path.startsWith("capture/") ? "capture " + (result.data?.state || "unavailable") :
+        "HTTP " + result.status + (result.json ? " (JSON)" : " (non-JSON)");
+      status("Connected. Last Instagram request: " + operation + " — " + outcome);
+    } catch {
+      try { port.disconnect(); } catch {}
+    } finally { executing = false; }
+  });
+  port.postMessage({type: "start", base: c.base, token: c.token});
 }
 
 function controls() {
   $("tab").disabled = !!connection;
-  $("automatic").disabled = !!connection;
+  $("automatic").disabled = !!connection || disconnecting;
+  $("visible").disabled = !!connection || disconnecting || !$("automatic").checked;
   $("refresh").disabled = !!connection;
   $("code").disabled = !!connection;
   $("connect").disabled = disconnecting || !!connection || !$("tab").options.length;
@@ -297,6 +325,7 @@ function controls() {
 }
 
 $("refresh").addEventListener("click", () => refreshTabs().catch(() => status("Cannot list Instagram tabs.")));
+$("automatic").addEventListener("change", controls);
 $("form").addEventListener("submit", async event => {
   event.preventDefault();
   if (disconnecting || connection || $("connect").disabled) return;
@@ -308,15 +337,16 @@ $("form").addEventListener("submit", async event => {
   }
   $("connect").disabled = true;
   $("code").value = "";
-  const c = {base: "http://127.0.0.1:" + Number(match[1]), token: match[2], tab, automatic: $("automatic").checked};
+  const c = {base: "http://127.0.0.1:" + Number(match[1]), token: match[2], tab,
+    automatic: $("automatic").checked, visible: $("automatic").checked && $("visible").checked};
   try {
-    const paired = await local(c, "/pair", {protocol: 8});
+    const paired = await local(c, "/pair", {protocol: 9});
     c.token = paired.token;
     if (typeof c.token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(c.token)) throw new Error();
     connection = c;
     controls();
     status("Connected. Waiting for Instagram account validation. Keep both tabs open.");
-    void pump(c);
+    startRelay(c);
   } catch {
     controls();
     status("Connection failed. Reload the Copperminer extension in chrome://extensions after updating, then use a new connection code.");
@@ -329,12 +359,14 @@ $("disconnect").addEventListener("click", async () => {
   connection = null;
   disconnecting = true;
   $("connect").disabled = true;
+  try { c.relay?.disconnect(); } catch {}
   try { await local(c, "/disconnect", {}); } catch {}
   await disposeCapture(c);
   disconnecting = false;
   controls();
   status("Disconnected. Start a new discovery to connect again.");
 });
+controls();
 refreshTabs().catch(() => status("Cannot list Instagram tabs."));
 
 function captureResult(data) {
@@ -358,7 +390,7 @@ function renderCapture(s) {
   $("capture").hidden = !s;
   if (!s) return;
   const messages = {
-    ready: s.automatic ? "Preparing background capture." : "Ready to capture " + s.kind + " " + s.value + ". Click Start capture.",
+    ready: s.automatic ? (s.visible ? "Preparing visible capture window." : "Preparing background capture.") : "Ready to capture " + s.kind + " " + s.value + ". Click Start capture.",
     recording: (s.automatic ? "Automatic capture running. " : "Recording. Browse the target. ") + "Indexed entries: " + s.uniqueCount,
     finishing: "Finishing capture...",
     stopping: "Stopping capture and retaining verified records...",
@@ -376,7 +408,7 @@ function renderCapture(s) {
 async function ensureWorker(c) {
   if (c.worker && c.workerId != null) return;
   if (c.worker) throw new Error("worker");
-  const port = chrome.runtime.connect({name: "copperminer-worker"});
+  const port = chrome.runtime.connect({name: c.visible ? "copperminer-visible-worker" : "copperminer-worker"});
   c.worker = port;
   c.workerGeneration = (c.workerGeneration || 0) + 1;
   c.workerRequests = new Map();
@@ -385,6 +417,8 @@ async function ensureWorker(c) {
       if (c.worker === port) {
         c.worker = null;
         c.workerId = null;
+        c.workerWindowId = null;
+        c.workerVisible = false;
         c.workerGeneration++;
         for (const finish of c.workerRequests.values()) finish(false);
         c.workerRequests.clear();
@@ -395,13 +429,16 @@ async function ensureWorker(c) {
       }
       reject(new Error("worker"));
     });
-    port.onMessage.addListener(({id, requestId, ok}) => {
+    port.onMessage.addListener(({id, windowId, visible, requestId, ok}) => {
       if (requestId !== undefined) {
         c.workerRequests.get(requestId)?.(ok === true);
         return;
       }
-      if (c.closed || c.worker !== port || !Number.isInteger(id)) return reject(new Error("worker"));
+      if (c.closed || c.worker !== port || !Number.isInteger(id) ||
+          !Number.isInteger(windowId) || visible !== (c.visible === true)) return reject(new Error("worker"));
       c.workerId = id;
+      c.workerWindowId = windowId;
+      c.workerVisible = visible;
       c.guard = new WorkerRestrictionGuard(c, id);
       resolve();
     });
@@ -412,6 +449,8 @@ function revokeWorker(c) {
   const port = c.worker;
   c.worker = null;
   c.workerId = null;
+  c.workerWindowId = null;
+  c.workerVisible = false;
   c.workerGeneration = (c.workerGeneration || 0) + 1;
   c.guard?.close();
   c.guard = null;
@@ -422,17 +461,26 @@ function revokeWorker(c) {
   try { port?.disconnect(); } catch {}
 }
 
+function relinquishVisibleWorker(c) {
+  if (!c.workerVisible || !c.worker) return;
+  // Immediately invalidate the local navigation generation. The owner
+  // releases the worker without deleting a tab the user has repurposed.
+  c.workerId = null;
+  c.workerGeneration++;
+  try { c.worker.postMessage({type: "relinquish"}); } catch {}
+}
+
 async function workerNavigate(c, generation, url) {
   if (c.closed || c.restricted || !c.worker || c.workerGeneration !== generation)
     throw new Error(c.restricted || "worker");
   const requestId = c.workerSequence = (c.workerSequence || 0) + 1;
   const ok = await new Promise(resolve => {
     const finish = value => {
-      clearTimeout(timeout);
+      cancelTimeout();
       c.workerRequests.delete(requestId);
       resolve(value);
     };
-    const timeout = setTimeout(() => finish(false), 10000);
+    const cancelTimeout = captureSchedule(c, () => finish(false), 10000);
     c.workerRequests.set(requestId, finish);
     try { c.worker.postMessage({type: "navigate", requestId, url,
       deadline: Date.now() + 10000}); } catch { finish(false); }
@@ -445,7 +493,7 @@ async function releaseDebugger(c, keepPage = false) {
   const previous = c.parked;
   if (!previous) return c.releasing;
   c.parked = null;
-  clearTimeout(previous.expiry);
+  previous.expiry?.();
   c.releasing = previous.detach(keepPage);
   await c.releasing;
 }
@@ -510,7 +558,7 @@ async function captureCommand(c, request) {
       c.capture = s;
       renderCapture(s);
       if (s.automatic) void s.start();
-      return captureResult({state: "ready", automatic: s.automatic});
+      return captureResult({state: "ready", automatic: s.automatic, visible: s.visible});
     }
     const s = c.capture;
     if (!s || s.viewer !== request.viewer || s.job !== job) return {error: "account"};
